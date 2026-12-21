@@ -248,6 +248,10 @@ wandb/*
 !docs/starVLA_guideline.md
 !docs/WM4A.md
 
+# Research notes for this fork
+!/AGENTS.md
+!/docs/lab/**/*.md
+
 
 logs/*
 bar
