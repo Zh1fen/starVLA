@@ -1,0 +1,15 @@
+# 单环境 Panda。所有相对路径均从 StarVLA 根目录解析。
+physics_hz: 500
+control_hz: 50
+camera_hz: 20
+size: 224
+render_device: "sapien_cuda:0"
+control: pd_ee_delta_pose
+mode: realtime_async
+horizon: 24
+refresh: 6
+delay_ms: 0
+seed: 17
+episodes: 1
+steps: 300
+video: true

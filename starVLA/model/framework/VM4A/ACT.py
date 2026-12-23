@@ -10,7 +10,10 @@ from PIL import Image
 # succeeds in environments without LeRobot; instantiating ACT raises a clear error instead.
 try:
     from lerobot.configs.types import FeatureType, PolicyFeature
-    from lerobot.constants import ACTION, OBS_STATE
+    try:
+        from lerobot.utils.constants import ACTION, OBS_STATE
+    except ModuleNotFoundError:  # LeRobot 0.3
+        from lerobot.constants import ACTION, OBS_STATE
     from lerobot.policies.act.configuration_act import ACTConfig
     from lerobot.policies.act.modeling_act import ACTPolicy
 
@@ -92,7 +95,9 @@ class ACT(baseframework):
             ),
         )
         self.action_model = ACTPolicy(act_config)
-        self._set_identity_normalizers()
+        # LeRobot 0.4 moved normalization to external processors.
+        if hasattr(self.action_model, "normalize_inputs"):
+            self._set_identity_normalizers()
 
     def _set_identity_normalizers(self) -> None:
         # starVLA StateActionTransform/PolicyNormProcessor own normalization.
