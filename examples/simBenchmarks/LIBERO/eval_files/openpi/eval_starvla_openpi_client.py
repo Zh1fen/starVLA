@@ -133,6 +133,7 @@ class EvalArgs:
     resize_size: int = 224
     seed: int = 7
     result_json: Path | None = None
+    save_video: bool = True
     log_action_stats: bool = True
     debug_dump_dir: Path | None = None
     noise_seed: int | None = None
@@ -160,6 +161,14 @@ def run(args: EvalArgs) -> dict[str, Any]:
         assets_checkpoint=args.assets_checkpoint,
         model_source=args.model_source,
     )
+
+    video_dir = None
+    if args.save_video and args.result_json is not None:
+        import imageio.v2 as imageio
+
+        video_dir = args.result_json.parent / "videos" / args.task_suite
+        video_dir.mkdir(parents=True, exist_ok=True)
+        log.info("Saving episode videos to %s", video_dir)
 
     task_suite = benchmark.get_benchmark_dict()[args.task_suite]()
     num_tasks = task_suite.n_tasks
@@ -208,6 +217,7 @@ def run(args: EvalArgs) -> dict[str, Any]:
             done = False
             t = 0
             logged_action_stats = False
+            replay_frames = []
 
             while t < max_steps + args.num_steps_wait:
                 if t < args.num_steps_wait:
@@ -268,12 +278,25 @@ def run(args: EvalArgs) -> dict[str, Any]:
                         raise ValueError(f"replan_steps={replan_steps} but server returned {len(actions)} actions")
                     action_plan.extend(actions[:replan_steps])
 
+                if video_dir is not None:
+                    replay_frames.append(np.ascontiguousarray(obs["agentview_image"][::-1, ::-1]))
                 obs, _, done, _ = env.step(action_plan.popleft().tolist())
                 if done:
                     task_successes += 1
                     total_successes += 1
                     break
                 t += 1
+
+            if video_dir is not None:
+                # Include the terminal observation so the final action is visible.
+                replay_frames.append(np.ascontiguousarray(obs["agentview_image"][::-1, ::-1]))
+                outcome = "success" if done else "failure"
+                name = f"task_{task_id + 1:02d}_episode_{ep_idx + 1:02d}_{outcome}.mp4"
+                tmp = video_dir / f".{name}.part.mp4"
+                imageio.mimwrite(tmp, replay_frames, fps=10, codec="libx264", output_params=["-threads", "2"])
+                if tmp.stat().st_size == 0:
+                    raise OSError(f"Empty video: {tmp}")
+                tmp.replace(video_dir / name)
 
             task_episodes += 1
             total_episodes += 1
@@ -346,6 +369,12 @@ def parse_args() -> EvalArgs:
     parser.add_argument("--resize-size", type=int, default=224)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--result-json", type=Path, default=None)
+    parser.add_argument(
+        "--save-video",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Save episode MP4s under videos/<suite> beside --result-json (disable with --no-save-video).",
+    )
     parser.add_argument("--log-action-stats", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--debug-dump-dir", type=Path, default=None)
     parser.add_argument("--noise-seed", type=int, default=None)
