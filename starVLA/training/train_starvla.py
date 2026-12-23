@@ -3,16 +3,17 @@
 # Implemented by [Jinhui YE / HKUST University] in [2025].
 
 """
-StarVLA’s trainer is built directly on native PyTorch + Accelerate + DeepSpeed, keeping the loop explicit and easy to hack.
+StarVLA uses native PyTorch + Accelerate + DeepSpeed, keeping the training loop explicit.
 Conventions:
 1. Store runtime state in dicts where possible (simplifies data info, procesing info, config, etc).
 2. Use multiple dataloaders to adapt heterogeneous data types / task mixtures.
-3. Put each training strategy in its own `trainer_*.py` file (avoid large if‑else chains).
+3. Put each training strategy in its own `trainer_*.py` file (avoid large if-else chains).
 """
 
 # Standard Library
 import argparse
 import json
+import logging
 import os
 import time
 from pathlib import Path
@@ -26,15 +27,15 @@ import torch.distributed as dist
 # NPU support: import torch_npu and enable automatic CUDA→NPU mapping.
 # On GPU-only environments this is a no-op (ImportError is silently ignored).
 try:
-    import torch_npu
-    from torch_npu.contrib import transfer_to_npu
+    import torch_npu  # noqa: F401 - importing enables NPU support.
+    from torch_npu.contrib import transfer_to_npu  # noqa: F401 - installs CUDA-to-NPU mappings.
 except ImportError:
     pass
 
 import wandb
 from accelerate import Accelerator, DeepSpeedPlugin
 from accelerate.logging import get_logger
-from accelerate.utils import set_seed
+from accelerate.utils import DistributedType, set_seed
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -105,15 +106,40 @@ def _unwrap_model(accelerator, model):
 
 
 def _get_state_dict(accelerator, model):
+    if accelerator.distributed_type == DistributedType.FSDP:
+        # Every shard owner participates in reconstructing the export on rank zero.
+        return accelerator.get_state_dict(model)
+    ds_plugin = getattr(getattr(accelerator, "state", None), "deepspeed_plugin", None)
+    if accelerator.distributed_type == DistributedType.DEEPSPEED and getattr(ds_plugin, "zero_stage", None) == 3:
+        return accelerator.get_state_dict(model)
+    if not accelerator.is_main_process:
+        return None
     if os.environ.get("STARVLA_DISABLE_DEEPSPEED") == "1":
         return _unwrap_model(accelerator, model).state_dict()
     return accelerator.get_state_dict(model)
+
 
 # Sane Defaults
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 # Initialize logger
 logger = get_logger(__name__)
+
+
+def _has_deepspeed_moe_params(param_groups) -> bool:
+    for group in param_groups:
+        for param in group.get("params", []):
+            if getattr(param, "allreduce", True) is False and hasattr(param, "group_name"):
+                return True
+    return False
+
+
+def _split_deepspeed_moe_param_groups(param_groups):
+    if not _has_deepspeed_moe_params(param_groups):
+        return param_groups
+    from deepspeed.moe.utils import split_params_into_different_moe_groups_for_optimizer
+
+    return split_params_into_different_moe_groups_for_optimizer(param_groups)
 
 
 def load_fast_tokenizer():
@@ -146,6 +172,7 @@ def prepare_data(cfg, accelerator, output_dir) -> DataLoader:
 def setup_optimizer_and_scheduler(model, cfg) -> Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler._LRScheduler]:
     """Set optimizer and scheduler."""
     param_groups = build_param_lr_groups(model=model, cfg=cfg)
+    param_groups = _split_deepspeed_moe_param_groups(param_groups)
     builder = torch.optim.AdamW
     if cfg.trainer.get("stateful", False):
         if cfg.trainer.optimizer.name.lower() == "muon":
@@ -162,7 +189,7 @@ def setup_optimizer_and_scheduler(model, cfg) -> Tuple[torch.optim.Optimizer, to
         betas=tuple(cfg.trainer.optimizer.betas),
         weight_decay=cfg.trainer.optimizer.weight_decay,
         eps=cfg.trainer.optimizer.eps,
-        fused=True,
+        fused=cfg.trainer.optimizer.get("fused", True),
     )
 
     if dist.is_initialized() and dist.get_rank() == 0:
@@ -214,6 +241,12 @@ class VLATrainer(TrainerUtils):
             self._init_checkpointing()
             self._adjust_lr_scheduler_for_resume()
 
+        save_artifacts = getattr(self.model, "save_training_artifacts", None)
+        if save_artifacts is not None:
+            if self.accelerator.is_main_process:
+                save_artifacts(self.config.output_dir)
+            self.accelerator.wait_for_everyone()
+
         freeze_modules = (
             self.config.trainer.freeze_modules
             if (self.config and hasattr(self.config.trainer, "freeze_modules"))
@@ -239,6 +272,11 @@ class VLATrainer(TrainerUtils):
             self.model, self.optimizer, self.vla_train_dataloader = self.setup_distributed_training(
                 self.accelerator, self.model, self.optimizer, self.vla_train_dataloader
             )
+
+        if getattr(self.accelerator, "is_fsdp2", False):
+            from torch.distributed.fsdp import register_fsdp_forward_method
+
+            register_fsdp_forward_method(self.model, "predict_action")
 
         self._init_wandb()
         if self.state:
@@ -363,11 +401,11 @@ class VLATrainer(TrainerUtils):
         """Save current training state."""
         if self.state:
             return self.state.save(self.completed_steps)
+        state_dict = _get_state_dict(self.accelerator, self.model)
+        state_dict = self._materialize_qwen_moe_ep_state_dict(state_dict)
         if self.accelerator.is_main_process:
             save_format = getattr(self.config.trainer, "save_format", "pt")
             checkpoint_path = os.path.join(self.checkpoint_dir, f"steps_{self.completed_steps}")
-
-            state_dict = _get_state_dict(self.accelerator, self.model)
             if save_format == "safetensors":
                 from safetensors.torch import save_file
 
@@ -399,7 +437,13 @@ class VLATrainer(TrainerUtils):
                 group_name = group.get("name", str(i))
                 metrics[f"learning_rate/{group_name}"] = last_lrs[i] if i < len(last_lrs) else last_lrs[-1]
             batches = self.state.offset if self.state else self.completed_steps
-            metrics["epoch"] = round(batches / len(self.vla_train_dataloader), 2)
+            # Streaming datasets need not have a finite length/epoch boundary.
+            try:
+                batches_per_epoch = len(self.vla_train_dataloader)
+            except TypeError:
+                batches_per_epoch = None
+            if batches_per_epoch:
+                metrics["epoch"] = round(batches / batches_per_epoch, 2)
             if self.state:
                 row = dict(step=self.completed_steps, consumed_batches=batches, **metrics)
                 with (Path(self.config.output_dir) / "metrics.jsonl").open("a") as file:
@@ -459,12 +503,10 @@ class VLATrainer(TrainerUtils):
             self.completed_steps += 1
 
             if self.accelerator.is_local_main_process:
-                progress_bar.set_postfix(
-                    {
-                        "data_times": f"{t_end_data - t_start_data:.3f}",
-                        "model_times": f"{t_end_model - t_start_model:.3f}",
-                    }
-                )
+                progress_bar.set_postfix({
+                    "data_times": f"{t_end_data - t_start_data:.3f}",
+                    "model_times": f"{t_end_model - t_start_model:.3f}",
+                })
 
             interval = self.config.trainer.eval_interval
             if interval and self.completed_steps % interval == 0:
@@ -577,16 +619,77 @@ class VLATrainer(TrainerUtils):
         self.metrics.clear()
         return result
 
+    def _materialize_qwen_moe_ep_state_dict(self, state_dict):
+        raw_model = _unwrap_model(self.accelerator, self.model)
+        qwen_interface = getattr(raw_model, "qwen_vl_interface", None)
+        qwen_model = getattr(qwen_interface, "model", None)
+        language_model = getattr(getattr(qwen_model, "model", None), "language_model", None)
+        layers = getattr(language_model, "layers", None)
+        if layers is None or not dist.is_initialized():
+            return state_dict
+
+        ep_layers = []
+        for layer_idx, layer in enumerate(layers):
+            mlp = getattr(layer, "mlp", None)
+            moe = getattr(mlp, "moe", None)
+            ds_moe = getattr(moe, "deepspeed_moe", None)
+            if ds_moe is not None and getattr(ds_moe, "ep_group", None) is not None:
+                ep_layers.append((layer_idx, mlp, ds_moe))
+        if not ep_layers:
+            return state_dict
+
+        materialized = state_dict
+        if self.accelerator.is_main_process and state_dict is not None:
+            materialized = {key: value for key, value in state_dict.items() if ".mlp.moe.deepspeed_moe." not in key}
+
+        for layer_idx, _mlp, ds_moe in ep_layers:
+            ep_group = ds_moe.ep_group
+            group_rank = dist.get_rank(group=ep_group)
+            group_dst = dist.get_global_rank(ep_group, 0)
+            if group_dst != 0:
+                continue
+
+            local_experts = ds_moe.experts.deepspeed_experts
+            group_size = dist.get_world_size(group=ep_group)
+            prefix = f"qwen_vl_interface.model.model.language_model.layers.{layer_idx}.mlp."
+
+            local_gate_up = torch.stack(
+                [expert.gate_up_proj.weight.detach().transpose(0, 1).contiguous() for expert in local_experts],
+                dim=0,
+            )
+            gate_up_parts = [torch.empty_like(local_gate_up) for _ in range(group_size)] if group_rank == 0 else None
+            dist.gather(local_gate_up, gather_list=gate_up_parts, dst=group_dst, group=ep_group)
+            if self.accelerator.is_main_process:
+                materialized[prefix + "experts.gate_up_proj"] = torch.cat(gate_up_parts, dim=0).cpu()
+            del local_gate_up, gate_up_parts
+
+            local_down = torch.stack(
+                [expert.down_proj.weight.detach().transpose(0, 1).contiguous() for expert in local_experts],
+                dim=0,
+            )
+            down_parts = [torch.empty_like(local_down) for _ in range(group_size)] if group_rank == 0 else None
+            dist.gather(local_down, gather_list=down_parts, dst=group_dst, group=ep_group)
+            if self.accelerator.is_main_process:
+                materialized[prefix + "experts.down_proj"] = torch.cat(down_parts, dim=0).cpu()
+                materialized[prefix + "gate.weight"] = ds_moe.gate.wg.weight.detach().cpu().clone()
+            del local_down, down_parts
+
+        if self.accelerator.is_main_process:
+            logging.getLogger(__name__).info("Materialized full Qwen3-VL-MoE expert weights from DeepSpeed EP shards")
+        return materialized
+
     def _finalize_training(self):
         """Training end processing."""
         if self.state:
             if self.completed_steps == self.config.trainer.max_train_steps:
                 self.state.export(self.model, self.completed_steps)
-        elif self.accelerator.is_main_process:
+        else:
+            state_dict = _get_state_dict(self.accelerator, self.model)
+            state_dict = self._materialize_qwen_moe_ep_state_dict(state_dict)
+        if not self.state and self.accelerator.is_main_process:
             save_format = getattr(self.config.trainer, "save_format", "pt")
             final_checkpoint = os.path.join(self.config.output_dir, "final_model")
             os.makedirs(final_checkpoint, exist_ok=True)
-            state_dict = _get_state_dict(self.accelerator, self.model)
             if save_format == "safetensors":
                 from safetensors.torch import save_file
 
@@ -595,6 +698,8 @@ class VLATrainer(TrainerUtils):
                 torch.save(state_dict, os.path.join(final_checkpoint, "pytorch_model.pt"))
             else:
                 raise ValueError(f"Unsupported save_format `{save_format}`. Expected `pt` or `safetensors`.")
+            if isinstance(self.config, AccessTrackedConfig):
+                self.config.save_accessed_config(Path(self.config.output_dir) / "config.yaml", use_original_values=False)
             logger.info(f"Training complete. Final model saved at {final_checkpoint}")
 
         if self.accelerator.is_main_process and getattr(self, "_wandb_enabled", False):
@@ -620,6 +725,8 @@ def main(cfg) -> None:
     logger.info("✅ Configuration wrapped for access tracking")
 
     output_dir = setup_directories(cfg=cfg)
+    if getattr(accelerator, "is_fsdp2", False):
+        set_seed(cfg.seed)
     if cfg.trainer.get("stateful", False):
         from transformers.modeling_utils import no_init_weights
 
