@@ -1,0 +1,60 @@
+run_id: lingbot_v2_robotwin
+run_root_dir: playground/Checkpoints
+seed: 42
+is_debug: false
+wandb_entity: your_wandb_entity
+wandb_project: starvla_robotwin
+
+framework:
+  name: LingBotVLA2
+  assets: playground/Checkpoints/lingbot_v2_6b_base_starvla
+  action_horizon: 50
+  action_dim: 14
+  precision: bfloat16
+  embodiment: examples/simBenchmarks/Robotwin/train_files/lingbot_v2/robotwin.json
+  train_expert_only: false
+  freeze_vision_encoder: false
+  gradient_checkpointing: true
+  use_alignment: true
+  teachers:
+    moge: playground/Pretrained_models/moge-2-vitb-normal/model.pt
+    depth: playground/Pretrained_models/lingbot-vla-v2-6b/depth/model.pt
+    video: playground/Pretrained_models/lingbot-vla-v2-6b/dino_video/teacher_step_10000.pth
+    video_config: playground/Pretrained_models/lingbot-vla-v2-6b/dino_video/config.yaml
+
+datasets:
+  vla_data:
+    dataset_py: robotwin_hdf5
+    data_root_dir: playground/Datasets/RoboTwin
+    data_mix: click_bell
+    split: aloha-agilex_clean_50
+    include_state: true
+    per_device_batch_size: 1
+    num_workers: 0
+
+trainer:
+  stateful: true
+  strategy: ddp
+  is_resume: false
+  stop_after_steps: 0
+  use_moe_expert_lr: true
+  pretrained_checkpoint: playground/Checkpoints/lingbot_v2_6b_base_starvla/checkpoints/model.safetensors
+  max_train_steps: 1000
+  num_warmup_steps: 50
+  save_interval: 500
+  eval_interval: 100
+  learning_rate:
+    base: 1.0e-5
+  lr_scheduler_type: cosine
+  scheduler_specific_kwargs: {}
+  freeze_modules: ''
+  max_grad_norm: 1.0
+  logging_frequency: 1
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-8
+    weight_decay: 0.0
+  save_format: pt

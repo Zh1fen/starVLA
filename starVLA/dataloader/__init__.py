@@ -69,6 +69,10 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
         vlm_train_dataloader = vlm_data_module["train_dataloader"]
         
         return vlm_train_dataloader
+    elif dataset_py == "robotwin_hdf5":
+        from starVLA.dataloader.robotwin_hdf5 import make_dataloader
+
+        return make_dataloader(cfg)
     elif dataset_py == "umi_datasets":
         from starVLA.dataloader.umi_datasets import make_umi_dataloader
 

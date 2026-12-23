@@ -53,3 +53,7 @@ VM4A provides from-scratch visuomotor baselines that use StarVLA's shared data, 
 | --- | --- | --- |
 | **ACT** | LeRobot ACTPolicy wrapper for direct image-and-state action chunking | real-robot validated; public checkpoint TBD per maintainer discussion |
 | **Diffusion Policy** | Vendored non-hybrid image policy with a ResNet-18 encoder and DDPM action generation | real-robot validated; public checkpoint TBD per maintainer discussion |
+
+## LingBot-VLA v2 6B for RoboTwin 2.0
+
+The [native StarVLA implementation](../starVLA/model/framework/VLM4A/LingBotVLA2.py) supports [6B Base](https://huggingface.co/robbyant/lingbot-vla-v2-6b) for new tasks and the [Robbyant 50K checkpoint](https://huggingface.co/robbyant/lingbot-vla-v2-6b-robotwin). The [RoboTwin example](../examples/simBenchmarks/Robotwin/train_files/lingbot_v2/README.md) covers [conversion](../examples/modelExtensions/LingBotVLA2/README.md), full fine-tuning, distributed restart and simulation.
