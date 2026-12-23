@@ -1,4 +1,24 @@
-# 新训练 · QwenGR00T + Qwen3-VL-2B + LIBERO
+# 训练与续训
+
+## 训练入口和断点类型
+
+[官方 VLA 入口](../../../starVLA/training/train_starvla.py) 统一使用 `VLATrainer` 和 Accelerate。启动方式决定进程数，训练配方决定是否保存完整状态。已有 LIBERO 脚本和默认 DeepSpeed 配置可以继续使用。
+
+| 场景 | 保存和恢复方式 |
+| --- | --- |
+| 未设置 `trainer.stateful` 或设为 `false` | 保持原有模型导出和按步数恢复学习率的流程。只有模型权重时无法还原优化器和数据位置 |
+| [LingBot 训练配方](../../../examples/simBenchmarks/Robotwin/train_files/lingbot_v2/README.md) 开启 `trainer.stateful` | 在更新边界调用 Accelerate 的 `save_state` 和 `load_state`，配套保存模型、优化器、调度器、随机状态和每个进程的数据进度。保留同一步的独立权重和整个状态目录 |
+
+完整续训使用相同的 `run_id`、进程数、配方和数据集，设置 `--trainer.is_resume true`。临时停训用 `--trainer.stop_after_steps N` 指定绝对步数，恢复时去掉该选项。不要为短测修改计划中的总步数。完整续训目前用于支持索引读取的 RoboTwin 数据和 PT 权重。其他数据集需先核实采样方式与评估接口。
+
+在 StarVLA 环境中可运行以下小模型检查。它使用临时目录和两个 CPU 进程，对比连续运行与中断恢复的结果，并验证普通模式的模型导出。
+
+```bash
+CUDA_VISIBLE_DEVICES="" PYTHONPATH=. python -m torch.distributed.run --standalone \
+  --nproc_per_node=2 tests/check_training_restart.py
+```
+
+## 新训练 · QwenGR00T + Qwen3-VL-2B + LIBERO
 
 按[环境页](../infrastructure.md)激活训练环境，使用[官方示例 YAML](../../../examples/simBenchmarks/LIBERO/train_files/starvla_cotrain_libero.yaml)。下例为单卡全量微调，SDPA，单卡 batch 4，梯度累积 4，有效 batch 16。`--trainer.freeze_modules '""'` 传入空字符串，取消示例默认的 VLM 冻结。`train_starvla.py` 读取四套 LIBERO 轨迹。混合 COCO 需要 `train_starvla_cotrain.py` 和对应的数据，可用资源见[环境页](../infrastructure.md)。训练里的 `eval_interval` 记录动作误差，仿真成功率见[评测页](evaluation.md)。
 

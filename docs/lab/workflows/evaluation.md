@@ -4,6 +4,14 @@
 
 以下使用 SYSU 的 30K 权重，命令从仓库根目录执行。先检查 GPU，示例卡号 0 按分配修改。5880 要换成本机实际存在的 checkpoint，并核对其配置和数据统计。
 
+## OpenPI 转换权重的评测和录像
+
+转换版 π₀.₅ 使用[专用客户端](../../../examples/simBenchmarks/LIBERO/eval_files/openpi/eval_starvla_openpi_client.py)和[对应模型服务](../../../examples/simBenchmarks/LIBERO/eval_files/openpi/README.md)，双方都选 `--model-source openpi`。下方的 2B 命令适用于 QwenGR00T。
+
+- 之前的 OpenPI 客户端只保存日志和结果。加入录像后，指定 `--result-json <本次目录>/<套件名>.json` 时默认在同目录的 `videos/<套件名>/` 保存主视角 MP4，10 fps，包括最后一帧。关闭录像使用 `--no-save-video`。未指定结果路径时不录制。
+- 文件名如 `task_01_episode_03_success.mp4`，任务和回合从 1 开始编号，失败后缀为 `failure`。每次重测使用新目录，避免覆盖。套件结束时核对视频数与 JSON 中的 `total_episodes`。
+- 客户端默认只测一个任务一次。每套完整测试 10 个任务、每任务 10 次需指定 `--max-tasks 10 --num-trials 10`。单独为四套生成 JSON，按实际完成数汇总。
+
 ## 快速检查一个套件
 
 在同一主机开两个终端，分别激活训练环境和仿真环境。两边各执行一次以下设置。

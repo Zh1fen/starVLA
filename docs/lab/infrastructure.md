@@ -22,7 +22,7 @@ df -h "$H200_ROOT"
 
 以下相对路径都从 **StarVLA 仓库根目录** 执行。按主机和用途只选一条。另开终端启动第二个进程时，重复该主机的准备步骤。
 
-| 主机 | 训练或模型服务 | 仿真客户端或整套评测 |
+| 主机 | 训练或模型服务 | LIBERO 客户端或整套评测 |
 | --- | --- | --- |
 | H200 | `source ../../.venvs/h200/activate-starvla.sh` | `source ../../.venvs/h200/activate-libero.sh` |
 | A100 | `source ../../.venvs/activate-starvla.sh` | `source ../../.venvs/activate-libero.sh` |
@@ -36,7 +36,9 @@ git status -sb
 nvidia-smi
 ```
 
-SYSU 训练解释器在相应激活脚本同级的 `starVLA/bin/python`，仿真在 `libero/bin/python`。5880 训练使用仓库内的 `.venv`，仿真使用个人目录下的 `.venvs/libero`。示例卡号都要按实际分配调整。
+SYSU 训练解释器在相应激活脚本同级的 `starVLA/bin/python`，LIBERO 仿真在 `libero/bin/python`。5880 训练使用仓库内的 `.venv`，仿真使用个人目录下的 `.venvs/libero`。示例卡号都要按实际分配调整。
+
+A100 的 [LingBot-VLA v2 / RoboTwin 2.0](experiments/lingbot-v2-robotwin.md) 使用独立仿真环境，入口为 `source ../../.venvs/activate-robotwin.sh`。激活后进入 RoboTwin，使用 `cd "$STARVLA_DIR"` 回到 StarVLA。模型端复用 A100 的 StarVLA 环境。若重建后缺少 HDF5 支持，在 StarVLA 环境执行 `uv pip install --python "$VIRTUAL_ENV/bin/python" h5py==3.16.0`。
 
 ## 资源位置
 
@@ -48,7 +50,20 @@ SYSU 训练解释器在相应激活脚本同级的 `starVLA/bin/python`，仿真
 | `playground/Datasets/LLaVA-OneVision-COCO` | 未部署 | 有 |
 | `playground/Pretrained_models/Qwen3-VL-2B-Instruct` | 有 | 有 |
 | `playground/Pretrained_models/Qwen3-VL-4B-Instruct` | 未见 | 有 |
-| `playground/Checkpoints/` | [2B 微调 run](experiments/libero-2b.md) | 有 PI 相关模型，未见该 30K run |
+| `playground/Checkpoints/` | [2B 微调 run](experiments/libero-2b.md)、[π₀.₅ 转换权重](experiments/pi05-libero.md) | 有 PI 相关模型，未见该 30K run |
+
+## 产物归档
+
+以下路径相对于 `playground/`。H200 和 A100 共用这些文件，切换机器时只需进入对应挂载点下的仓库。
+
+| 内容 | 位置 |
+| --- | --- |
+| 原始模型与教师权重 | `Pretrained_models/<模型名>/`，SYSU 通过软链接访问共享权重 |
+| 转换权重、正式训练 | `Checkpoints/<模型名或 run_id>/`，评测日志、视频和结果随对应模型保留 |
+| 探索实验 | `Checkpoints/experiments/<实验名>/`，同一次实验按阶段建子目录 |
+| 临时验证 | `Checkpoints/debug/lingbot_v2/` 保存短测和早期联调，`Checkpoints/debug/benchmark/` 保存环境与读写测试 |
+
+SYSU 上原来的 `ms_p0_1408600_<阶段>` 已归入 `Checkpoints/experiments/ms_p0_1408600/<阶段>/`。例如，回测使用 `playground/Checkpoints/experiments/ms_p0_1408600/act/act.pt`。历史日志和配置保留运行时的旧路径。复现实验时用当前示例配方，并按上表指定归档后的权重位置。
 
 ## 维护环境
 
