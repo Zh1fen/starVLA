@@ -30,6 +30,7 @@ def main():
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     args = parser.parse_args()
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -40,7 +41,7 @@ def main():
         model = baseframework.from_pretrained(str(args.checkpoint))
     if type(model).__name__ != "LingBotVLA2":
         raise ValueError(f"Expected LingBotVLA2, got {type(model).__name__}")
-    model.cuda().eval()
+    model.to(args.device).eval()
     print(f"StarVLA loaded {len(model.state_dict())} tensors from {args.checkpoint}", flush=True)
     WebsocketPolicyServer(
         policy=RoboTwinPolicy(model),
@@ -53,6 +54,7 @@ def main():
             "cameras": ["head", "left", "right"],
             "chunk_size": model.policy.config.chunk_size,
             "seed": args.seed,
+            "device": args.device,
         },
     ).serve_forever()
 

@@ -12,6 +12,7 @@
 | 核对已有权重和评测证据 | [2B 全量微调实验](experiments/libero-2b.md) |
 | 查看转换版 π₀.₅ 的 LIBERO 结果和录像 | [π₀.₅ 快测](experiments/pi05-libero.md) |
 | 从 Base 全参数微调、断点续训与双臂仿真评测 | [LingBot-VLA v2 · RoboTwin 2.0](experiments/lingbot-v2-robotwin.md) |
+| 用 LingBot-VLA v2 评测 RMBench 记忆任务 | [环境、协议与运行入口](../../examples/simBenchmarks/RMBench/README.md) |
 | 替换视觉语言模型、接入完整策略 | [MiniCPM](../../examples/modelExtensions/MiniCPM/README.md) · [MiniCPM-RobotManip](../../examples/modelExtensions/MiniCPM-RobotManip/README.md) |
 
 ## 研究思路
