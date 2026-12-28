@@ -12,6 +12,8 @@ from .runtime import Actions, Clock, ObservationHistory, inference_stats
 
 def run_episode(env, camera, cfg, policy, seed, warmup=False):
     reset = dict(seed=seed, options=cfg["reset_options"]) if cfg.get("reset_options") else seed
+    if getattr(policy, "codec", None):
+        ms.check_base(env, cfg)
     initial = camera.reset(env, reset)
     history = ObservationHistory(camera, lambda: ms.state(env), ms.state(env), cfg.get("alignment", "latest"))
     actions = Actions(policy, cfg, ms.action_layout(env, cfg))
@@ -33,8 +35,10 @@ def run_episode(env, camera, cfg, policy, seed, warmup=False):
     clock = Clock(cfg, history.capture, camera.receive)
     info = {}
     try:
-        with ms.clock_hooks(env, clock):
+        with ms.guarded_ik(env, actions.guard, cfg) as guard, ms.clock_hooks(env, clock):
             for k in range(cfg["steps"]):
+                if guard:
+                    guard.begin_step()
                 obs = history.observe(k, clock.ticks)
                 t = perf_counter()
                 action, source = actions.get(obs)
@@ -45,6 +49,8 @@ def run_episode(env, camera, cfg, policy, seed, warmup=False):
                 controls.append(dict(step=k, frame_tick=obs["tick"], source=source,
                                      state_tick=obs["state_tick"], observed=t, issued=issued,
                                      applied=clock.applied, end=end))
+                if guard:
+                    controls[-1].update(guard=guard.events.copy(), arm_rejected=guard.rejected)
                 if info.get("done") and cfg.get("stop_on_done", True):
                     break
         elapsed = end - clock.start
@@ -65,6 +71,10 @@ def run_episode(env, camera, cfg, policy, seed, warmup=False):
         return dict(zip(("p50", "p95", "p99", "max"), np.percentile(values, [50, 95, 99, 100]).tolist(),
                         strict=True))
 
+    if guard:
+        stats["action_guard"] = dict(guard.counts)
+        stats["arm_rejections"] = sum(row["arm_rejected"] for row in controls)
+        stats["accepted_arm_targets"] = sum(row["source"] >= 0 and not row["arm_rejected"] for row in controls)
     stats.update(requests=actions.requests, unaccepted=actions.requests-len(actions.events),
                  **inference_stats(actions.events, controls))
     if clock.realtime:
@@ -111,13 +121,15 @@ def verify(env, seed, initial, frames, cfg, recording=None):
         raise ValueError("轨迹出现非有限值")
     error = 0.
     joints = cfg.get("qdim", 9)
-    for x, a in zip(states, actions, strict=True):
-        error = max(error, float(np.max(np.abs(ms.state(env)[:joints]-x[:joints]))))
-        if recording is None:
-            info = ms.step(env, a, cfg)
-        else:
-            *_, raw = recording.step(gym.spaces.unflatten(env.single_action_space, a))
-            info = {"success": bool(raw["success"].item())} if "success" in raw else {}
+    ms.check_base(env, cfg)
+    with ms.guarded_ik(env, cfg=cfg):
+        for x, a in zip(states, actions, strict=True):
+            error = max(error, float(np.max(np.abs(ms.state(env)[:joints]-x[:joints]))))
+            if recording is None:
+                info = ms.step(env, a, cfg)
+            else:
+                *_, raw = recording.step(gym.spaces.unflatten(env.single_action_space, a))
+                info = {"success": bool(raw["success"].item())} if "success" in raw else {}
     passed = info["success"] if info else bool(env.evaluate()["success"].item())
     dq = np.diff(states[:, :joints], axis=0) * cfg["control_hz"]
     switches = np.flatnonzero(np.diff(np.signbit(actions[:, -1])))

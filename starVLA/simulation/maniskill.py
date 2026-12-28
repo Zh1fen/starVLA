@@ -171,6 +171,113 @@ def _controllers(env):
             yield (f"arm{i}_" if len(arms)>1 else "")+key, c
 
 
+def _robot_spec(agent, hz):
+    """只为核对过的原生控制器发布物理语义。其他本体继续走原生路径。"""
+    if agent.uid not in ("panda", "panda_wristcam", "piper_x"):
+        return None
+    from pathlib import Path
+    from .robot.action import MODES, describe
+    from .robot.embodiment import embodiment
+
+    mode = agent.control_mode
+    if mode not in MODES:
+        return None
+    robot = embodiment(agent.uid)
+    if Path(agent.urdf_path).read_bytes() != robot.xml or agent.ee_link_name != robot.tcp:
+        raise ValueError("仿真本体 URDF 或 TCP 与动作描述不一致")
+    controllers = agent.controller.controllers
+    if tuple(controllers) != ("arm", "gripper"):
+        raise ValueError("控制器顺序应为 arm、gripper")
+    arm, fingers = (controllers[k].config for k in controllers)
+    if (tuple(j.name for j in agent.robot.active_joints) != robot.arm+robot.fingers
+            or tuple(arm.joint_names) != robot.arm or tuple(fingers.joint_names) != robot.fingers):
+        raise ValueError("仿真关节顺序与 URDF 描述不匹配")
+    mimic = fingers.mimic[robot.fingers[1]]
+    if (not fingers.normalize_action or fingers.use_delta or (fingers.lower, fingers.upper) != robot.finger_range
+            or mimic["joint"] != robot.fingers[0] or mimic.get("multiplier", 1) != robot.mimic
+            or mimic.get("offset", 0) != 0):
+        raise ValueError("夹爪范围或双指联动不匹配")
+    spec = describe(robot, mode, hz, _array(agent.robot.pose.raw_pose))
+    delta = spec["reference"] != "absolute"
+    if (arm.normalize_action != delta or arm.use_delta != delta
+            or arm.use_target != (spec["reference"] == "previous_target")):
+        raise ValueError("原生控制器的增量参考或缩放不匹配")
+    if spec["space"] == "eef":
+        if arm.ee_link != robot.tcp or arm.frame != "root_translation:root_aligned_body_rotation":
+            raise ValueError("末端控制器坐标系不匹配")
+        if delta and (arm.pos_lower, arm.pos_upper, arm.rot_lower, arm.rot_upper) != (-.1, .1, -.1, .1):
+            raise ValueError("末端控制器增量比例不匹配")
+    elif delta and (arm.lower, arm.upper) != (-.1, .1):
+        raise ValueError("关节控制器增量比例不匹配")
+    return spec
+
+
+def check_base(env, cfg):
+    """版本 1 的数据要求固定基座。任务重置若改变外参，拒绝写出错误的目标。"""
+    if "robot_spec" in cfg:
+        from .robot.kinematics import pose_matrix
+        actual = pose_matrix(_array(env.agent.robot.pose.raw_pose))
+        expected = pose_matrix(cfg["robot_spec"]["world_from_base"])
+        if not np.allclose(actual, expected, atol=1e-6, rtol=0):
+            raise ValueError("基座位姿已改变，不能沿用采集或训练时的本体描述")
+
+
+@contextmanager
+def guarded_ik(env, guard=None, cfg=None):
+    """新末端策略与其回放共用同一限速器。原生控制器仅求解一次，失败时保持实测关节。"""
+    if guard is None and cfg is not None and "ik_guard_version" in cfg:
+        from .robot.action import ActionCodec, ActionFormat, CommandGuard
+        if cfg["ik_guard_version"] != 1 or cfg.get("actual_control") != "pd_ee_delta_pose":
+            raise ValueError("轨迹使用未知的末端控制保护版本或控制器")
+        guard = CommandGuard(ActionCodec(cfg["robot_spec"], ActionFormat("eef")))
+    if guard is None or guard.codec.fmt.space != "eef":
+        yield guard
+        return
+    from time import perf_counter
+
+    arm = env.agent.controller.controllers["arm"]
+    solver = arm.kinematics
+    original = solver.compute_ik
+    overridden = "compute_ik" in vars(solver)
+
+    def reject(reason):
+        if reason:
+            guard.report(reason, rejected=True)
+        # ManiSkill 在 IK 返回 None 时保持当前实测值，下一步从实测关节重新限速。
+        guard.last = None
+        return None
+
+    def checked(*args, **kwargs):
+        start = perf_counter()
+        result = original(*args, **kwargs)
+        if perf_counter()-start > guard.codec.spec["dt"]:
+            return reject("ik_timeout")
+        if result is None:
+            return reject("ik_failed")
+        q = _array(result)
+        if not np.isfinite(q).all():
+            return reject("ik_nonfinite")
+        if hasattr(solver, "pmodel"):
+            # CPU Pinocchio 的关节链已按原生控制器排序，不额外建模或重复求逆解。
+            chain = _array(kwargs["q0"][:, solver.pmodel_active_joint_indices]).copy()
+            indices = _array(solver.pmodel_controlled_joint_indices)
+            chain[indices] = q
+            jac = solver.pmodel.compute_single_link_local_jacobian(chain, solver.end_link_idx)[:, indices]
+            if not np.isfinite(jac).all() or np.linalg.svd(jac, compute_uv=False)[-1] < 1e-6:
+                return reject("ik_singular")
+        safe = guard.joint_goal(q, _array(arm.qpos))
+        return reject(None) if safe is None else result.new_tensor(safe).reshape_as(result)
+
+    solver.compute_ik = checked
+    try:
+        yield guard
+    finally:
+        if overridden:
+            solver.compute_ik = original
+        else:
+            del solver.compute_ik
+
+
 def configure(env, cfg):
     """从环境推断数据格式。只写入可序列化字段，不把仿真实例传到渲染进程。"""
     import gymnasium as gym
@@ -206,6 +313,11 @@ def configure(env, cfg):
                actual_control=env.agent.control_mode,
                controller_classes={k: f"{type(c).__module__}.{type(c).__qualname__}"
                                    for k, c in _controllers(env)})
+    cfg.pop("robot_spec", None)
+    if len(arms) == 1:
+        spec = _robot_spec(arms[0], cfg["control_hz"])
+        if spec is not None:
+            cfg["robot_spec"] = spec
     if len(qnames+tcp) != state(env).size:
         raise ValueError("本体状态维度与关节、末端配置不符")
     if not cfg.get("instruction"):
@@ -219,6 +331,8 @@ def check_interface(recorded, current):
             continue
         if key not in recorded or key not in current or recorded[key] != current[key]:
             raise ValueError(f"示范和运行环境的 {key} 不一致")
+    if "robot_spec" in recorded and recorded["robot_spec"] != current.get("robot_spec"):
+        raise ValueError("示范和运行环境的本体、控制器或基座位姿不一致")
     if list(recorded["cameras"]) != list(current["cameras"]):
         raise ValueError("示范和运行环境的相机顺序不一致")
 
@@ -252,6 +366,12 @@ def action_layout(env, cfg):
                     lo, hi = _array(c.action_space_low), _array(c.action_space_high)
                     q = 2*(q-lo)/np.maximum(hi-lo, 1e-8)-1
                 neutral[section] = q
+                keep[section] = True
+            elif kind == "PDEEPoseController" and cfg.get("actual_control") == "pd_ee_pose" and "robot_spec" in cfg:
+                from .robot.kinematics import pose_matrix, rotation_labels
+
+                pose = pose_matrix(_array(c.ee_pose_at_base.raw_pose))
+                neutral[section] = np.r_[pose[:3, 3], rotation_labels(pose[:3, :3], "euler_xyz")]
                 keep[section] = True
             elif kind not in ("PDJointVelController", "PDBaseVelController", "PDBaseForwardVelController"):
                 raise ValueError(f"{name} 的 {kind} 需要明确 neutral_action 与 hold_indices")

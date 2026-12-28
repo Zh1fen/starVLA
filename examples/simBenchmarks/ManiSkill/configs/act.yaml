@@ -14,6 +14,13 @@ datasets:
     per_device_batch_size: 16
     validation_fraction: 0.125
     alignment: latest
+    # 取消注释以启用版本化目标。space 也可选 joint，representation 也可选 absolute。
+    # action:
+    #   space: eef
+    #   representation: relative
+    #   frame: base
+    #   rotation: rotation_6d
+    #   gripper: continuous
     workers: 0
 trainer:
   stateful: true

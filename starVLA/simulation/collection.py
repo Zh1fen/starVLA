@@ -39,6 +39,8 @@ def record_solutions(cfg, make, out):
                 continue
             row = dict(row, seed=seed, steps=int(env.elapsed_steps.item()))
             ok = row["ok"] = bool(row["ok"] and row["steps"] and env.evaluate()["success"].item())
+            if ok:
+                ms.check_base(env, cfg)
             rec.flush_trajectory(save=ok)
             if ok:
                 row["episode"] = successes
@@ -81,10 +83,13 @@ def run_series(cfg, make, out, run_episode, *, source=None, record=False, datase
         ms.configure(env, cfg)
         if source and "controller_classes" in source.recorded:
             ms.check_interface(source.recorded, cfg)
+        policy = load_policy(checkpoint, cfg) if checkpoint else None
+        codec = getattr(policy, "codec", None)
+        if codec and codec.fmt.space == "eef":
+            cfg["ik_guard_version"] = 1
         (out / "config.json").write_text(json.dumps(
             dict(cfg, checkpoint=checkpoint, dataset=dataset, replay=source.path if source else None),
             default=str, indent=2))
-        policy = load_policy(checkpoint, cfg) if checkpoint else None
         raw = stack.enter_context(source.open()) if source else None
         add = stack.enter_context(recorder.dataset_writer(dataset, cfg))
         recording = None
@@ -113,13 +118,15 @@ def run_series(cfg, make, out, run_episode, *, source=None, record=False, datase
                 if hasattr(controller, "plan") and not cfg.get("fixed_steps"):
                     settings["steps"] = max(cfg["steps"], len(controller.plan) + 10)
             if recording or source:
+                ms.check_base(env, cfg)
                 initial = env.get_state().cpu().numpy().copy()
             stats, trace, frames = run_episode(env, camera, settings, controller, seed, warmup=policy is not None)
             if source:
                 index = row["episode_id"]
                 stats.update(replay_episode=index, source_episode=source.source_ids[index],
                              **ep.check(env, frames, settings))
-                stats["replay_success"] = bool(stats["success"]) and not stats["dropped"]
+                stats["replay_success"] = (bool(stats["success"]) and not stats["dropped"]
+                                           and not stats.get("arm_rejections"))
                 # NPZ 或精简 HDF5 缺少关节参考时，独立重放一次检查可复现性。
                 if add and ep.qpos is None and stats["replay_success"]:
                     stats.update(verify(env, seed, initial, frames, settings))
@@ -127,7 +134,7 @@ def run_series(cfg, make, out, run_episode, *, source=None, record=False, datase
                     raise ValueError(f"轨迹 {row['episode_id']} 重放失败，未发布数据集")
             elif recording:
                 stats["replay_success"] = False
-                if stats["success"]:
+                if stats["success"] and not stats.get("arm_rejections"):
                     stats.update(verify(env, seed, initial, frames, settings, recording=recording))
                     recording.flush_trajectory(save=stats["replay_success"])
                     if stats["replay_success"]:

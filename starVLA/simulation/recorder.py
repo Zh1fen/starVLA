@@ -24,16 +24,32 @@ def create_dataset(path, cfg):
         "timing": dict(dtype="float32", shape=(4,),
                        names=["captured_s", "available_s", "observed_s", "applied_s"]),
     }
+    if "robot_spec" in cfg:
+        spec = cfg["robot_spec"]
+        fields = spec["robot"]["arm"] if spec["space"] == "joint" else [
+            "base_x", "base_y", "base_z", "qw", "qx", "qy", "qz"]
+        features["controller.target"] = dict(dtype="float32", shape=(len(fields)+1,), names=fields+["gripper"])
+        features["observation.gripper_width"] = dict(dtype="float32", shape=(1,), names=["width_m"])
     return LeRobotDataset.create(repo_id=f"local/{path.name}", root=path, robot_type=cfg["robot_type"],
                                  fps=cfg["control_hz"], features=features, vcodec="h264",
                                  video_backend="pyav", image_writer_threads=4)
 
 
-def save_episode(dataset, frames, task, trace):
+def save_episode(dataset, frames, task, trace, spec=None):
     views = [k for k in dataset.meta.features if k.startswith("observation.images.")]
-    for (obs, action), step in zip(frames, trace["control"], strict=True):
+    if spec is not None:
+        from .robot.action import native_targets
+        from .robot.embodiment import embodiment
+        states = np.stack([x["current_state"] for x, _ in frames])
+        raw = np.stack([u for _, u in frames])
+        targets = native_targets(spec, states, raw).astype(np.float32)
+        robot = embodiment(spec["robot"]["uid"])
+        widths = robot.opening(states[:, robot.dof:robot.qdim]).astype(np.float32)
+    for i, ((obs, action), step) in enumerate(zip(frames, trace["control"], strict=True)):
         wall = [obs["captured"], obs["available"], step["observed"], step["applied"]]
         dataset.add_frame({
+            **({"controller.target": targets[i], "observation.gripper_width": widths[i:i+1]}
+               if spec is not None else {}),
             "observation.state": obs["state"],
             "observation.current_state": obs["current_state"],
             "observation.camera_state": obs["camera_state"],
@@ -105,7 +121,7 @@ def dataset_writer(path, cfg):
             with (work / "meta/replay.jsonl").open("x") as log:
                 def add(frames, trace, stats):
                     index = ds.num_episodes
-                    save_episode(ds, frames, cfg["instruction"], trace)
+                    save_episode(ds, frames, cfg["instruction"], trace, cfg.get("robot_spec"))
                     row = dict(episode=index, verified=True, **stats)
                     print(json.dumps(row), file=log, flush=True)
                     return index

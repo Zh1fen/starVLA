@@ -74,6 +74,90 @@ def perturb_anchor(state, action, offset, state_scale, action_scale):
     return x, a
 
 
+def physical_targets(data, cfg, columns, bounds, anchors):
+    """只接受含控制时实测状态的单臂完整示范，按回合恢复目标，按请求窗口编码。"""
+    from dataclasses import asdict
+
+    from omegaconf import OmegaConf
+
+    from starVLA.simulation.robot.action import ActionCodec, ActionFormat, describe, native_targets, validate_spec
+    from starVLA.simulation.robot.embodiment import embodiment
+
+    d = cfg.datasets.vla_data
+    if (not d.get("simulation") or d.simulation.get("observation") == "qpos"
+            or "observation.current_state" not in columns):
+        raise ValueError("动作转换需要 StarVLA 完整状态和控制器元数据")
+    if any(d.get(k) for k in ("initial_red_view", "anchor_noise_mm", "tcp_targets", "action_representation")):
+        raise ValueError("版本化动作不能混用旧版 TCP 标签、参照或原点扰动")
+    meta = OmegaConf.to_container(d.simulation, resolve=True)
+    uid, mode = meta["robot_type"], meta["actual_control"]
+    if (uid != data.meta.info["robot_type"] or d.fps != meta["control_hz"]
+            or meta["state_names"] != list(data.meta.features["observation.state"]["names"])
+            or meta["action_names"] != list(data.meta.features["action"]["names"])):
+        raise ValueError("LeRobot 中的本体、频率或字段顺序与记录不一致")
+    spec = meta.get("robot_spec")
+    if spec is None:
+        # Phase 0 两份固定基座示范没有版本字段，只识别已核对过的任务及字段。
+        joints = [f"joint_{i+1}" for i in range(meta["qdim"])]
+        if (uid, meta["env_id"], mode) == ("panda_wristcam", "StarVLA-PickPlace-v1", "pd_ee_delta_pose"):
+            base_x = -.615
+            actions = ["dx", "dy", "dz", "drx", "dry", "drz", "gripper"]
+            joints[-2:] = ["finger_l", "finger_r"]
+        elif (uid, meta["env_id"], mode) == ("piper_x", "StarVLA-Tabletop-v1", "pd_joint_pos"):
+            base_x = -.38
+            actions = [f"arm_{i}" for i in range(6)] + ["gripper_0"]
+        else:
+            raise ValueError("旧示范缺少本体描述，请使用当前版本回放导出")
+        if meta["action_names"] != actions or meta["state_names"] != joints + [
+                "tcp_x", "tcp_y", "tcp_z", "qw", "qx", "qy", "qz"]:
+            raise ValueError("旧示范字段与已验证的 Phase 0 布局不符")
+        spec = describe(embodiment(uid), mode, d.fps, [base_x, 0, 0, 1, 0, 0, 0])
+        d.simulation.robot_spec = spec
+        d.simulation.robot_spec_source = "phase0"
+    validate_spec(spec, uid, mode, d.fps)
+    fmt = ActionFormat(**d.action)
+    d.action = asdict(fmt)
+    codec = ActionCodec(spec, fmt)
+    cfg.framework.action_dim = codec.dim
+    measured = columns["observation.current_state"]
+    if anchors.shape != measured.shape:
+        raise ValueError("请求状态与控制时状态的形状不同")
+    targets = []
+    for start, end in bounds:
+        x = measured[start:end]
+        values = native_targets(spec, x, columns["action"][start:end])
+        if "controller.target" in columns:
+            recorded = columns["controller.target"][start:end]
+            if recorded.shape != values.shape or not np.allclose(values, recorded, atol=2e-6, rtol=0):
+                raise ValueError(f"回合 {len(targets)} 的 controller.target 与原始指令不一致")
+        if "observation.gripper_width" in columns:
+            r = codec.robot
+            width = r.opening(x[:, r.dof:r.qdim])
+            recorded = columns["observation.gripper_width"][start:end].reshape(-1)
+            if recorded.shape != width.shape or not np.allclose(width, recorded, atol=1e-6, rtol=0):
+                raise ValueError(f"回合 {len(targets)} 的夹爪开度与实测双指位置不一致")
+        try:
+            targets.append(codec.convert(values, x))
+        except ValueError as exc:
+            raise ValueError(f"回合 {len(targets)} 的动作转换失败，{exc}") from exc
+    return codec, np.concatenate(targets)
+
+
+def window_stats(codec, targets, anchors, starts, horizon):
+    """用完整训练窗口估计标签分布，避免跨回合或把验证窗口计入。"""
+    count = 0
+    total = squares = np.zeros(codec.dim)
+    for offset in range(0, len(starts), 256):
+        ids = np.asarray(starts[offset:offset+256])
+        windows = targets[ids[:, None]+np.arange(horizon)]
+        labels = codec.encode(windows, anchors[ids]).reshape(-1, codec.dim)
+        total = total + labels.sum(axis=0)
+        squares = squares + np.square(labels).sum(axis=0)
+        count += len(labels)
+    mean = total/count
+    return {"mean": mean.tolist(), "std": np.sqrt(np.maximum(squares/count-mean**2, .01**2)).tolist()}
+
+
 class Demonstrations:
     """针对单机小数据集，按回合切分后只在训练行上估计统计量。"""
 
@@ -109,7 +193,12 @@ class Demonstrations:
         key = "observation.camera_state" if d.alignment == "aligned" else "observation.current_state"
         if key not in data.meta.features and d.alignment == "latest":
             key = "observation.state"  # 旧版示范
-        columns = data.hf_dataset.select_columns([key, "action", "episode_index"]).with_format("numpy")[:]
+        fields = [key, "action", "episode_index"]
+        if "action" in d:
+            for field in ("observation.current_state", "controller.target", "observation.gripper_width"):
+                if field not in fields and field in data.meta.features:
+                    fields.append(field)
+        columns = data.hf_dataset.select_columns(fields).with_format("numpy")[:]
         for i, (start, end) in enumerate(bounds):
             if not (columns["episode_index"][start:end] == i).all():
                 raise ValueError(f"第 {i} 个回合的行索引不匹配")
@@ -117,14 +206,17 @@ class Demonstrations:
         if not np.isfinite(x).all() or not np.isfinite(a).all():
             raise ValueError("数据集中存在非有限值")
         mode = action_representation(d)
-        if mode != "native":
+        self.codec = None
+        if "action" in d:
+            self.codec, a = physical_targets(data, cfg, columns, bounds, x)
+        elif mode != "native":
             features = data.meta.features
             check_tcp_layout(features["observation.state"].get("names"), features["action"].get("names"),
                              data.meta.info.get("robot_type"), d.alignment)
             if "simulation" in d and d.simulation.actual_control != "pd_ee_delta_pose":
                 raise ValueError("末端目标训练需要 pd_ee_delta_pose 示范")
             a = tcp_targets(x, a)
-        self.anchors = x[:, 9:12].copy() if mode == "relative" else None
+        self.anchors = x if self.codec else (x[:, 9:12].copy() if mode == "relative" else None)
         self.images = [read_view(data, "observation.images."+k, f.image_size[0]) for k in f.image_keys]
         if d.get("initial_red_view"):
             if d.initial_red_view not in f.image_keys or not d.get("time_periods") or mode == "native":
@@ -138,7 +230,9 @@ class Demonstrations:
             x = time_state(x, steps, d.time_periods)
             f.state_dim = x.shape[1]
         action_stats = stats(a[rows])
-        if self.anchors is not None:
+        if self.codec:
+            action_stats = window_stats(self.codec, a, self.anchors, self.train, self.horizon)
+        elif self.anchors is not None:
             # 平移依赖窗口起点。只在训练窗口估计其统计量，其余四维保持原配方。
             starts = np.asarray(self.train)
             indices = starts[:, None] + np.arange(self.horizon)
@@ -165,7 +259,10 @@ class Demonstrations:
 
     def __getitem__(self, i):
         chunk = self.actions[i:i+self.horizon]
-        if self.anchors is not None:
+        if getattr(self, "codec", None):
+            labels = self.codec.encode(chunk, self.anchors[i]).astype(np.float32)
+            chunk = normalize(labels, self.action_stats)
+        elif self.anchors is not None:
             chunk = normalize(relative_tcp_chunk(chunk, self.anchors[i]), self.action_stats)
         state = self.states[i]
         if self.noise and self.train_mask[i]:
@@ -195,9 +292,11 @@ def main():
     parser.add_argument("--alignment", choices=["latest", "aligned"])
     parser.add_argument("--lr", type=float)
     parser.add_argument("--time-periods", type=float, nargs="+", help="按回合编码的周期，单位为控制步")
+    parser.add_argument("--action-space", choices=["joint", "eef"],
+                        help="选择版本化物理动作，默认使用相对表示。省略时沿用配方。")
     rep = parser.add_mutually_exclusive_group()
     rep.add_argument("--action-representation", choices=["native", "absolute", "relative"],
-                     help="原始控制指令、绝对 TCP 目标或相对块起点的 TCP 目标")
+                     help="指定动作空间时为绝对或固定锚点相对目标。未指定时保留旧 TCP 配方。")
     rep.add_argument("--tcp-targets", action="store_true", default=None,
                      help="兼容旧命令，等价于 --action-representation absolute")
     parser.add_argument("--anchor-noise-mm", type=float, help="训练时 TCP 原点高斯扰动的单轴标准差，单位毫米")
@@ -210,6 +309,16 @@ def main():
     t, d = cfg.trainer, cfg.datasets.vla_data
     t.stop_after_steps, t.is_resume = args.stop_after, args.resume
     # 旧命令保留旧字段，避免断点签名发生变化。命令行显式选择的表示优先于 YAML。
+    if args.action_space or "action" in d:
+        if args.tcp_targets or args.action_representation == "native":
+            parser.error("版本化动作空间不能与 --tcp-targets 或 native 同用")
+        if "action" not in d:
+            d.action = {}
+        if args.action_space:
+            d.action.space = args.action_space
+        if args.action_representation:
+            d.action.representation = args.action_representation
+            args.action_representation = None
     if args.tcp_targets:
         d.pop("action_representation", None)
         d.tcp_targets = True

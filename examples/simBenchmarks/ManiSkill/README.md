@@ -12,6 +12,7 @@
 | 训练 ACT | [train.py](train.py) 和 [act.yaml](configs/act.yaml) |
 | 添加任务或物体 | [抓放环境](tasks/pick_place.py)、[可配置桌面](tasks/tabletop.py) |
 | 添加本体 | [PiPER X](robots/piper_x.py) 和 [桌面适配注册](tasks/__init__.py) |
+| 本体与动作 | [本体描述](../../../starVLA/simulation/robot/embodiment.py)、[离线运动学](../../../starVLA/simulation/robot/kinematics.py)、[动作转换](../../../starVLA/simulation/robot/action.py) |
 | 修改专家策略 | [Panda](experts/panda.py)、[PiPER X](experts/piper_x.py) |
 | 转换本体或调用规划器 | [资产转换](tools/prepare_piper_x.py)、[MPLib 规划](tools/plan.py) |
 | 修改实时调度或渲染 | [时钟与动作队列](../../../starVLA/simulation/runtime.py)、[独立渲染](../../../starVLA/simulation/renderer.py) |
@@ -348,6 +349,47 @@ M=examples.simBenchmarks.ManiSkill
 
 每区交替加入接近阶段的平面扰动并重新对准。独立渲染进程以 20 Hz 拍摄前视和腕部画面，50 Hz 控制流复用最新可用帧。训练输入为两路 RGB 和 16 维本体状态，动作块共用块起点作为平移参考。评测仍用 300 步和原有任务判定。旧的 `tools.native_demos` 命令已转发到相同入口，保留历史实验的调用方式。
 
+## 两种机械臂的动作表示
+
+Franka Panda 与 PiPER X 都可选关节或末端目标，再选绝对或固定锚点相对表示。训练时显式传 `--action-space`，或在 [act.yaml](configs/act.yaml) 启用 `datasets.vla_data.action`。默认使用块起点相对表示。没有这个配置时沿用旧配方，原有权重无需转换。
+
+| 训练参数 | 部署时的控制器 | 每步输出维数，包含夹爪 |
+| --- | --- | --- |
+| `--action-space joint --action-representation relative` 或 `absolute` | `--control pd_joint_pos` | Panda 8，PiPER X 7 |
+| `--action-space eef --action-representation relative` 或 `absolute` | `--control pd_ee_delta_pose` | 默认 10，平移 3、旋转 6、夹爪 1 |
+
+下面从已有的 Panda 示范训练末端相对动作。先按[环境说明](#准备环境)设置 `PY`，按实际数据位置设置 `DATA`。换 PiPER X 时改用该本体的示范，并在两条评测命令中添加 `--config examples/simBenchmarks/ManiSkill/configs/piper_x.yaml`。
+
+```bash
+M=examples.simBenchmarks.ManiSkill
+DATA=playground/Datasets/panda_native_261227_1530
+EXP="playground/Checkpoints/experiments/act_eef_$(date +%Y%m%d_%H%M%S)"
+"$PY" -m "$M.train" --dataset "$DATA" --output "$EXP/act" --action-space eef --action-representation relative
+CKPT="$EXP/act/final_model/pytorch_model.pt"
+"$PY" -m "$M.run" --checkpoint "$CKPT" --control pd_ee_delta_pose --mode step --seed 1501 --no-video --output "$EXP/step"
+"$PY" -m "$M.run" --checkpoint "$CKPT" --control pd_ee_delta_pose --mode realtime_async --seed 1501 --no-video --output "$EXP/async"
+```
+
+- 关节目标用弧度。末端以基座为参考，平移用米。相对原点取本次请求真正使用的状态，`latest` 用控制时状态，`aligned` 用相机曝光时状态。一整个块共用同一个原点，异步返回后不随丢弃的前缀改变。模型输出的绝对目标或解码后的目标在下发时转成控制器命令。
+- 末端相对表示默认沿基座轴，旋转为 `Rᵢ R₀ᵀ`。设 `frame: tool` 可改为 `T₀⁻¹ Tᵢ`。旋转可选 `rotation_6d`（前两列）、`quat_wxyz`、`rotvec` 或 `euler_xyz`（内禀 XYZ）。夹爪默认连续，−1 夹紧、+1 张开。`gripper: binary` 以大于零为开，丢失中间开度。
+- 使用含完整状态的 StarVLA LeRobot 导出。原生指令在 `action`，由其恢复的物理目标在 `controller.target`，实测状态和开度在 `observation.current_state`、`observation.gripper_width`。末端目标记录在 IK 和关节限速之前。跨空间转换未必唯一。仅含 qpos 的官方格式仍按原生动作训练。
+- 评测先校验本体、控制器、频率与相机。查看 `action_guard` 的限速和拒绝原因，`arm_rejections` 记录手臂拒绝次数，`accepted_arm_targets` 统计下发成功的目标数。夹爪独立控制。触发手臂拒绝的回合不进入示范。详见[验收与限制](../../../docs/lab/experiments/maniskill-simulation.md#phase-1-动作与运动学)。
+
+离线 FK、IK 不需要创建场景。以基座系目标为例，初值和输出都只含手臂关节。求解失败时 `q` 为空，检查 `reason`。
+
+```python
+from starVLA.simulation.robot.embodiment import embodiment
+from starVLA.simulation.robot.kinematics import Kinematics
+
+r = embodiment("piper_x")  # 也可用 panda_wristcam
+kin = Kinematics(r)
+q = r.limits[:, :2].mean(axis=1)
+target = kin.fk(q)
+target[2, 3] += 0.001
+result = kin.ik(target, q)
+print(result.reason, result.q, result.translation_m, result.angle_rad)
+```
+
 ## 采集、训练和回测
 
 以下为独立实验示例。先选择 GPU，执行训练时使用单个可见设备。每次新实验使用新目录。采集和评测的种子分开。
@@ -369,7 +411,7 @@ CKPT=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint
 上例的训练参数适用于固定节奏的 Panda 抓放。省略这些可选参数仍训练原始增量动作模型。读取权重时会从同目录配置恢复对应的输入和控制方式。
 
 - `--time-periods` 给每个控制步加入正弦和余弦特征，周期单位是控制步。每个回合从 0 开始。节奏变化或任务中途暂停时需要重新验证。
-- 动作表示用 `--action-representation` 选择。默认 `native` 直接学习示范里的控制指令。Panda 还支持下列两种 TCP 目标表示，均要求 `latest` 对齐和标准的 `pd_ee_delta_pose` 控制器。两者均保留原旋转增量和夹爪指令，只改变平移标签。
+- 旧版配方在未指定 `--action-space` 时，用 `--action-representation` 选择动作表示。默认 `native` 直接学习示范里的控制指令。Panda 还支持下列两种 TCP 目标表示，均要求 `latest` 对齐和标准的 `pd_ee_delta_pose` 控制器。两者均保留原旋转增量和夹爪指令，只改变平移标签。
   - `absolute` 预测每个控制步的目标位置，单位为米。旧选项 `--tcp-targets` 等价，原训练断点续训时沿用原命令。
   - `relative` 预测相对动作块起点的目标偏移。将上例中的 `--tcp-targets` 替换为 `--action-representation relative` 并使用新输出目录。假设该块从第 t 步开始，第 k 项平移标签为 `实际 TCP[t+k] + 0.1 × 示范归一化平移[t+k] − 实际 TCP[t]`。每个窗口单独取原点，只在训练窗口计算平移统计量。
   - 推理时用请求发起时的本体位置还原整块相对预测，绝对目标进入动作队列。过期丢帧不会改变该块的原点。执行每个目标时才用最新 TCP 位置换算并限幅。

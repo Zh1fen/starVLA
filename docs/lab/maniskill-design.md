@@ -1,20 +1,20 @@
 # ManiSkill 技术债与验收清单
 
-**共 9 项技术债，分为 42 个验收子项。Phase 0 已通过 2 个子项，39 个待验收，另有 1 个持续执行。** 这里记录后续要做的工作。已有成果和实验指标见[仿真回归](experiments/maniskill-simulation.md)和[Panda ACT](experiments/maniskill-panda-act.md)。具体命令见[操作手册](../../examples/simBenchmarks/ManiSkill/README.md)。
+**共 9 项技术债，分为 42 个验收子项。截至 Phase 1 已通过 10 个子项，31 个待验收，另有 1 个持续执行。** 这里记录后续要做的工作。已有成果和实验指标见[仿真回归](experiments/maniskill-simulation.md)和[Panda ACT](experiments/maniskill-panda-act.md)。具体命令见[操作手册](../../examples/simBenchmarks/ManiSkill/README.md)。
 
-先保留可复现版本，再做 Franka Panda 和 PiPER X 的动作与运动学。P0 先固定基线和接口，P1 再验证扩展与可比性，P2 开展新算法和规模化实验。这是工作顺序建议，编号沿用最初审查顺序。每条只在一处勾选，跨项依赖按编号引用。
+已保存基线并验证 Franka Panda 和 PiPER X 的动作与运动学。P0 先固定基线和接口，P1 再验证扩展与可比性，P2 开展新算法和规模化实验。这是工作顺序建议，编号沿用最初审查顺序。每条只在一处勾选，跨项依赖按编号引用。
 
 | 编号 | 原始问题 | 先查哪里 | 整项状态 |
 | --- | --- | --- | --- |
 | [D01](#d01) | 仿真公共层与 ManiSkill 耦合 | 环境接口、快照和插件 | 有基础，待解耦 |
-| [D02](#d02) | 动作语义和运动学依赖 Panda | 两本体、四种表示和原生增量 | 部分实现，优先整改 |
+| [D02](#d02) | 动作语义和运动学依赖 Panda | 两本体、四种表示和原生增量 | [八项通过](experiments/maniskill-simulation.md#phase-1-动作与运动学) |
 | [D03](#d03) | 实时调度算法与运行器耦合 | 时钟、动作队列和推理线程 | 有基线，待拆分 |
 | [D04](#d04) | 训练入口依赖 ACT 和小数据集 | 数据、模型、训练接口 | 有基线，待通用化 |
 | [D05](#d05) | 历史实验逻辑进入公共策略 | 首帧红色参照、时间编码 | 待隔离 |
 | [D06](#d06) | 配置与运行参数复杂 | 命令、配置覆盖和依赖 | 待整理 |
 | [D07](#d07) | 评测协议不统一 | 实验条件、指标、失败统计 | 有记录，待定协议 |
 | [D08](#d08) | 缺少能区分异步算法的任务 | 专家技能、动态目标、对照实验 | 静态已验证，动态待做 |
-| [D09](#d09) | 工作树与可复现版本未对齐 | Git 标签、旧权重、测试证据 | `maniskill-phase0`，持续回归 |
+| [D09](#d09) | 工作树与可复现版本未对齐 | Git 标签、旧权重、测试证据 | `maniskill-phase0`、`maniskill-phase1`，持续回归 |
 
 ## 六阶段整改路线
 
@@ -40,9 +40,9 @@ Phase 表示依赖顺序，P0、P1、P2 表示优先级。表中每个子项只�
 3. 当主项所列工作及依赖都有证据，再更新表中状态。若范围变化，保留原编号、调整原因与替代项。拆分和合并不应让剩余工作消失。后续回归失败时重新打开对应子项。
 4. 交接时列出这次通过了什么、仍缺什么、下一项从哪里开始。旧测试通过只说明已覆盖的行为仍成立。新功能还需要能暴露原问题的用例。
 
-**下一步是 Phase 1.1。** 先比较 Pinocchio 等运动学工具、ManiSkill 和 MuJoCo 的控制约定、OpenPI 和 LeRobot 的动作处理及 RoboTwin 的专家实现。拿两种本体的固化轨迹核对坐标、动作与误差，再讨论选型和接口。1.2 定义本体与坐标，1.3 实现 FK、IK 和夹爪，1.4 处理绝对、固定锚点相对和原生增量，1.5 验证数据、标签、推理与物理执行的一致性。
+**下一步是 Phase 2。** 先列出重置、执行、观测、快照和资源关闭的边界，用不依赖仿真器的假环境复跑同一控制循环。然后比较主环境和渲染副本的同刻画面，将画面内容错误与延迟交付分开测试，再隔离旧版 Panda 专项逻辑。接口和目录按真实依赖一起整理。
 
-第一条纵向验证用同一条 Panda 示范完成“原生动作 → 固定锚点相对标签 → 控制目标 → 物理回放”，再用 PiPER X 重复。其余组合依次填表。先保留原生控制器，避免同时改变控制器和标签导致误差无法归因。
+Phase 1 只增加 [robot 子包](../../starVLA/simulation/robot/)，把本体、离线运动学、动作表示三项职责分开。原生控制器校验留在 [ManiSkill 适配器](../../starVLA/simulation/maniskill.py)，模型加载、轨迹、采集和执行仍使用原来的入口。选择依据和候选对照见[动作实验](experiments/maniskill-simulation.md#phase-1-动作与运动学)。
 
 ## 已验证基线与边界
 
@@ -69,29 +69,29 @@ Phase 表示依赖顺序，P0、P1、P2 表示优先级。表中每个子项只�
 
 ### 两种机械臂的动作、坐标与运动学
 
-[当前策略](../../starVLA/simulation/policy.py)中的 `9:12` 和 0.1 米比例绑定 Panda。Panda 原生支持关节和末端的绝对及增量控制。[PiPER X](../../examples/simBenchmarks/ManiSkill/robots/piper_x.py) 注册了 `pd_joint_pos`、`pd_joint_delta_pos` 和 `pd_ee_delta_pose`。其[专家](../../examples/simBenchmarks/ManiSkill/experts/piper_x.py)中的 `vertical_ik` 只为竖直下抓设计。注册控制器、验证控制器和实现通用离线逆解是三项不同工作。
+[旧版策略](../../starVLA/simulation/policy.py)中的 `9:12` 和 0.1 米比例仅供历史 Panda 模型。新模型通过[动作接口](../../starVLA/simulation/robot/action.py)按关节顺序及控制器换算。Panda 原生支持关节和末端的绝对及增量控制。[PiPER X](../../examples/simBenchmarks/ManiSkill/robots/piper_x.py) 注册了 `pd_joint_pos`、`pd_joint_delta_pos` 和 `pd_ee_delta_pose`。其[专家](../../examples/simBenchmarks/ManiSkill/experts/piper_x.py)中的 `vertical_ik` 只为竖直下抓设计。注册控制器、验证控制器和实现通用离线逆解是三项不同工作。
 
-- [ ] **D02.1 · P0** 定义本体和动作说明。包含关节名、顺序、自由度、世界到基座与法兰到 TCP 的变换、角度和长度单位、旋转表示及组合顺序、控制缩放与限位、动作时间间隔、夹爪字段和版本。采集、训练、权重和执行共用说明。故意调换两个关节或给两种本体传同样的七维数组，验证不兼容配置会在执行前被发现。
-- [ ] **D02.2 · P0** 分开记录原始指令、控制目标和实测轨迹。支持关节与末端两种空间下的绝对及固定锚点相对标签。保留原生 Delta，并标记其相对实测状态还是上次目标。用存在跟踪误差的样例区分这两种 Delta。原始指令不覆盖，派生标签注明来源和可逆范围。
-- [ ] **D02.3 · P0** 按动作块窗口生成相对标签。锚点取这次请求实际使用的本体状态，保存对应物理步。异步返回、跳过前缀或跨块替换不重设旧锚点。测试同一轨迹不同起点、不同块长、重叠窗口、图像与状态错位及延迟返回。执行原生增量时按控制器约定在应用动作处换算。
-- [ ] **D02.4 · P0** 明确旋转表示和坐标约定。测试基座平移和旋转、非零 TCP 偏移、绕不同轴旋转、四元数正负等价、接近 180°。内核可用旋转矩阵，边界按数据需要适配轴角、四元数、欧拉角或 6D。记录轴序、四元数分量顺序和左右乘。旧版 XYZ 相对加原生旋转增量保持独立版本。
-- [ ] **D02.5 · P0** 分离夹爪和手臂指令。记录实际开度、归一化上下界、正负方向、双指联动及二值命令的阈值。验证全开、半开、闭合、越界、等待时保持和重置。二值化损失的信息要明确，不能承诺可逆。
-- [ ] **D02.6 · P0** 提供可离线使用的 FK、IK 和坐标转换。对照机器人模型及仿真 TCP，在多组关节位置上检验 FK。用当前关节角作为逆解初值，记录 FK(IK(T)) 的平移误差、旋转角误差、连续性与耗时。冗余机械臂允许不同等价关节解。原生末端控制器已做 IK 时避免重复求解。后端选型待对测，不预设新依赖。
-- [ ] **D02.7 · P0** 覆盖奇异位形、不可达、超关节范围、非有限值、速度过大和求解超时。明确拒绝、保持、限幅、重新规划及恢复行为，记录原因和次数。验证不会向环境下发无效动作。可达性与无碰撞路径分开检查。
-- [ ] **D02.8 · P0** 完成下表八个组合，逐格补充离线、物理和异常证据。保留 Panda 旧权重及 PiPER X 原生关节示范的回归。缺任意一个组合时注明未覆盖范围。
+- [x] **D02.1 · P0** 定义本体和动作说明。包含关节名、顺序、自由度、世界到基座与法兰到 TCP 的变换、角度和长度单位、旋转表示及组合顺序、控制缩放与限位、动作时间间隔、夹爪字段和版本。采集、训练、权重和执行共用说明。故意调换两个关节或给两种本体传同样的七维数组，验证不兼容配置会在执行前被发现。
+- [x] **D02.2 · P0** 分开记录原始指令、控制目标和实测轨迹。支持关节与末端两种空间下的绝对及固定锚点相对标签。保留原生 Delta，并标记其相对实测状态还是上次目标。用存在跟踪误差的样例区分这两种 Delta。原始指令不覆盖，派生标签注明来源和可逆范围。
+- [x] **D02.3 · P0** 按动作块窗口生成相对标签。锚点取这次请求实际使用的本体状态，保存对应物理步。异步返回、跳过前缀或跨块替换不重设旧锚点。测试同一轨迹不同起点、不同块长、重叠窗口、图像与状态错位及延迟返回。执行原生增量时按控制器约定在应用动作处换算。
+- [x] **D02.4 · P0** 明确旋转表示和坐标约定。测试基座平移和旋转、非零 TCP 偏移、绕不同轴旋转、四元数正负等价、接近 180°。内核可用旋转矩阵，边界按数据需要适配轴角、四元数、欧拉角或 6D。记录轴序、四元数分量顺序和左右乘。旧版 XYZ 相对加原生旋转增量保持独立版本。
+- [x] **D02.5 · P0** 分离夹爪和手臂指令。记录实际开度、归一化上下界、正负方向、双指联动及二值命令的阈值。验证全开、半开、闭合、越界、等待时保持和重置。二值化损失的信息要明确，不能承诺可逆。
+- [x] **D02.6 · P0** 提供可离线使用的 FK、IK 和坐标转换。对照机器人模型及仿真 TCP，在多组关节位置上检验 FK。用当前关节角作为逆解初值，记录 FK(IK(T)) 的平移误差、旋转角误差、连续性与耗时。冗余机械臂允许不同等价关节解。原生末端控制器已做 IK 时避免重复求解。选用 SAPIEN 自带的 Pinocchio，离线越界时用 SciPy 做有界重试。
+- [x] **D02.7 · P0** 覆盖奇异位形、不可达、超关节范围、非有限值、速度过大和求解超时。明确拒绝、保持、限幅、重新规划及恢复行为，记录原因和次数。验证不会向环境下发无效动作。可达性与无碰撞路径分开检查。
+- [x] **D02.8 · P0** 完成下表八个组合，逐格补充离线、物理和异常证据。保留 Panda 旧权重及 PiPER X 原生关节示范的回归。缺任意一个组合时注明未覆盖范围。
 
 **验算样例。** 初始 X 为 30 cm，目标为 31、32、34、35 cm。固定锚点相对量为 1、2、4、5 cm。相对上一目标的逐步增量为 1、1、2、1 cm。若第三步开始时实测仅为 31.5 cm，到 34 cm 的实测增量应为 2.5 cm。丢掉前两步后，旧块第三步的固定锚点标签仍为 4 cm。
 
-**表格填写规则。** 每格依次填写“编码解码 / 原生控制器执行 / 异常路径”，附验收记录编号。下表追踪新统一接口，已有专用实现见基线。
+每格依次为“编码解码 / 实际物理任务 / 异常路径”。每个本体按同一批两条示范分别验证四种表示，编号对应[验收矩阵](experiments/maniskill-simulation.md#八种动作组合)。成功数衡量已知目标的物理回放。学习策略单列。
 
 | 目标空间与表示 | 定义 | Franka Panda | PiPER X |
 | --- | --- | --- | --- |
-| Joint Absolute | 目标关节角 qᵢ | 待验 | 待验 |
-| Joint Relative | qᵢ − q₀，q₀ 为块起点观测 | 待验 | 待验 |
-| EEF Absolute | 约定坐标系中的 TCP 位姿 Tᵢ | 待验 | 待验 |
-| EEF Relative | 局部系示例 T₀⁻¹Tᵢ，解码为 T₀ 乘相对位姿 | 待验 | 待验 |
+| Joint Absolute | 目标关节角 qᵢ | A1 通过 / 2/2 / 通过 | A2 通过 / 2/2 / 通过 |
+| Joint Relative | qᵢ − q₀，q₀ 为块起点观测 | A3 通过 / 2/2 / 通过 | A4 通过 / 2/2 / 通过 |
+| EEF Absolute | 约定坐标系中的 TCP 位姿 Tᵢ | A5 通过 / 2/2 / 通过 | A6 通过 / 2/2 / 通过 |
+| EEF Relative | 默认基座轴，工具系可选 T₀⁻¹Tᵢ | A7 通过 / 2/2 / 通过 | A8 通过 / 2/2 / 通过 |
 
-沿基座轴表达时平移为 pᵢ − p₀，旋转如用左乘则为 RᵢR₀ᵀ。工具系相对平移为 R₀ᵀ(pᵢ − p₀)。非零初始旋转能暴露这两种写法混用的问题。现有 Panda 标签只对 XYZ 做差，保留原生旋转增量和夹爪，不能直接改名为完整 SE(3)。
+沿基座轴表达时平移为 pᵢ − p₀，旋转如用左乘则为 RᵢR₀ᵀ。工具系相对平移为 R₀ᵀ(pᵢ − p₀)。非零初始旋转能暴露这两种写法混用的问题。历史 Panda 标签只对 XYZ 做差，保留原生旋转增量和夹爪，不能直接改名为完整 SE(3)。
 
 ## D03
 
@@ -215,19 +215,28 @@ Phase 表示依赖顺序，P0、P1、P2 表示优先级。表中每个子项只�
 
 ## 已有测试入口与验收记录
 
-在 StarVLA 根目录执行。下方为历史基线测试的复查入口，未覆盖的新行为需补用例。物理与规划测试需要可用的仿真机、资产、Vulkan 和独立规划环境。
+在 StarVLA 根目录执行。下方覆盖原回归和动作矩阵。矩阵另需本地 `playground/Datasets/maniskill_io_261227_1634/{feedback,piper_x}`，可通过 `STARVLA_TEST_DEMOS` 指向含这两个子目录的新版导出。物理与规划测试需要可用的仿真机、资产、Vulkan 和独立规划环境。
 
 ```bash
-python -m pytest -q tests/test_maniskill_{runtime,integration,trajectories}.py
-STARVLA_TEST_PHYSICS=1 STARVLA_TEST_PLANNER=1 python -m pytest -q tests/test_maniskill_{runtime,integration,trajectories}.py
+python -m pytest -q tests/test_maniskill_*.py
+STARVLA_TEST_PHYSICS=1 STARVLA_TEST_PLANNER=1 python -m pytest -q tests/test_maniskill_*.py
 ```
 
+- [动作与运动学](../../tests/test_maniskill_robot.py)包含 `test_control_matrix`、`test_native_controller_target`、`test_fk_ik_offline_guards`、`test_relative_frames_and_delayed_replacement` 和 `test_lerobot_target_columns_and_anchor`。日志根目录与复查步骤见 [Phase 1 记录](experiments/maniskill-simulation.md#phase-1-动作与运动学)。
 - [时钟与队列](../../tests/test_maniskill_runtime.py)可从 `test_stale_prefix_is_skipped_and_future_replaced`、`test_camera_state_stays_aligned_during_delayed_delivery_and_drops` 和 `test_timing_uses_first_application_and_excludes_unused_chunks` 开始。
 - [本体与集成](../../tests/test_maniskill_integration.py)可从 `test_piper_x_vertical_ik_against_urdf`、`test_relative_tcp_chunk_anchor_and_legacy_modes` 和 `test_mode_identical_physics_for_same_actions` 开始。
 - [录制与重放](../../tests/test_maniskill_trajectories.py)可从 `test_official_motionplan_replay_and_dataset`、`test_dual_arm_actions_roundtrip` 和 `test_merge_rejects_duplicates_and_conflicting_configuration` 开始。
 
 | 子项 | 范围和版本 | 实际检查和结果 | 证据 | 状态与剩余工作 |
 | --- | --- | --- | --- | --- |
+| D02.1 | 两本体的版本 1 描述 | 关节错序、同维异义、控制频率不符均拒绝。核对 9 种原生控制模式 | `inputs.json`、`logs/gpu02.log` | 通过，仅固定基座单臂 |
+| D02.2 | 原始指令、目标与实测状态 | 4 条新导出共 1,023 步与原始 HDF5 指令逐项相等。实测增量与目标增量分别对照 | `lerobot/`、`inputs.json` | 通过，保留原始指令 |
+| D02.3 | 固定锚点与过期动作 | 10、24、50 步窗口，延迟、重叠、替换、曝光与控制错位。64 条旧示范两种空间各 6,825 个训练窗口 | `logs/cpu04.log`、`logs/legacy03.log` | 通过，调度器整改在 D03 |
+| D02.4 | 旋转与坐标 | 4 种旋转表示、两种相对坐标约定、非零基座和 TCP 偏移。逐步比对原生末端目标 | `logs/gpu02.log` | 通过，XYZ 旧版独立 |
+| D02.5 | 双指开度与指令 | 2 种联动、开闭与中间值、越界、保持、重置。读回实际开度核对双指行程 | `inputs.json`、`logs/act04.log` | 通过，二值化有损 |
+| D02.6 | 双本体离线运动学 | 1,023 帧仿真 TCP 对照及 FK(IK)，比较两种前向后端，逐帧记录逆解误差与耗时分位数 | `logs/act04.log`、`logs/edge01.log` | 通过，保留原生在线逆解 |
+| D02.7 | 异常与恢复 | 奇异、不可达、非有限、越界、超速、超时、后续有效动作。两本体各 128 个贴限目标 | `logs/cpu04.log`、`logs/edge01.log` | 通过，未验证路径无碰撞 |
+| D02.8 | `maniskill-phase1` | A1–A8 共 16/16。8 组 ACT 更新与重载。旧 ACT 两种模式各 2/2，双本体原生回放各 2/2 | [验收矩阵](experiments/maniskill-simulation.md#八种动作组合)、`verification.json` | 通过，新配方完整训练归 D04 |
 | D09.1 | SYSU 2026-12-28，`maniskill-phase0` | 独立恢复 1,141 个文件，拒绝覆盖及损坏包。H200 通过 74 项、跳过 8 项，A100 通过 82 项 | [恢复验证](experiments/maniskill-simulation.md#phase-0-恢复验证) 的 `archive.sha256`、`provenance/`、`logs/` | 已通过，沿用已装环境 |
 | D09.2 | 同一恢复版本与旧数据 | 64 条示范共 9,256 步，Panda、PiPER X 重放各 2/2，ACT 步进与实时异步各 2/2 | 同一目录下的 `data.json`、`verification.json` 和逐回合日志 | 已通过，历史两组 20/20 单列 |
 | D09.3 | 每批整改 | 按[回归规则](experiments/maniskill-simulation.md#后续怎么回归)保存基线与候选版本的差异 | 每批附上测试、分母、失败与证据路径 | 持续执行 |

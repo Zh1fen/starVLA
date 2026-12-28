@@ -127,6 +127,11 @@ class Actions:
     def __init__(self, policy, cfg, layout=None):
         self.policy = policy
         self.to_control = getattr(policy, "to_control", None)
+        self.codec = getattr(policy, "codec", None)
+        self.guard = None
+        if self.codec is not None:
+            from .robot.action import CommandGuard
+            self.guard = CommandGuard(self.codec)
         self.mode = cfg["mode"]
         self.delay = cfg["delay_ms"] / 1000
         self.refresh = cfg["refresh"]
@@ -151,8 +156,13 @@ class Actions:
         policy_start = perf_counter() if self.delay else start
         chunk = np.asarray(self.policy(obs), dtype=np.float32)
         policy_end = perf_counter()
-        if chunk.shape != (self.horizon, self.dim) or not np.isfinite(chunk).all():
-            raise ValueError(f"动作必须为有限的 [{self.horizon}, {self.dim}] 数组，收到 {chunk.shape}")
+        dim = self.codec.dim if self.codec else self.dim
+        if chunk.shape != (self.horizon, dim) or not np.isfinite(chunk).all():
+            raise ValueError(f"动作必须为有限的 [{self.horizon}, {dim}] 数组，收到 {chunk.shape}")
+        if self.codec:
+            # 在线程内一次性解码。过期、接收、跨块替换均不重设锚点。
+            chunk = self.codec.decode(chunk, obs["state"])
+            return obs["step"], chunk, start, perf_counter(), policy_start, policy_end, int(obs["state_tick"])
         if self.to_control is None:
             chunk = np.clip(chunk, self.layout["low"], self.layout["high"])
         return obs["step"], chunk, start, perf_counter(), policy_start, policy_end
@@ -164,7 +174,9 @@ class Actions:
         self.queue = {first+i: (a, source) for i, a in enumerate(chunk) if first+i >= k}
         event = dict(step=source, accepted=k, start=start, end=end, expired=min(len(chunk), k-first))
         if timing:
-            event["policy_start"], event["policy_end"] = timing
+            event["policy_start"], event["policy_end"] = timing[:2]
+            if len(timing) > 2:
+                event["anchor_tick"] = timing[2]
         self.events.append(event)
         self.next_request = (source if self.mode == "realtime_async" else k) + self.refresh
 
@@ -185,8 +197,13 @@ class Actions:
                     self.queue.clear()
                 self.pending = self.executor.submit(self.infer, obs)
         action, source = self.queue.pop(k, (self.hold.copy(), -1))
-        if source >= 0 and self.to_control is not None:
-            action = np.asarray(self.to_control(action, obs), dtype=np.float32)
+        if source >= 0 and (self.guard or self.to_control is not None):
+            if self.guard:
+                action = self.guard.command(action, obs["current_state"])
+                if action is None:
+                    return self.hold.copy(), -1
+            else:
+                action = np.asarray(self.to_control(action, obs), dtype=np.float32)
             if action.shape != (self.dim,) or not np.isfinite(action).all():
                 raise ValueError("换算后的动作维度错误或含非有限值")
             action = np.clip(action, self.layout["low"], self.layout["high"])

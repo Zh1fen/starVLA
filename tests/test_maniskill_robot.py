@@ -1,0 +1,497 @@
+"""固定锚点、控制器和离线运动学回归。物理回放单独使用 Phase 0 示例。"""
+import json
+import os
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+pytest.importorskip("scipy")
+from starVLA.simulation import maniskill as ms
+from starVLA.simulation.robot.action import (
+    ActionCodec, ActionFormat, CommandGuard, describe, native_targets, validate_spec,
+)
+from starVLA.simulation.robot.embodiment import embodiment
+from starVLA.simulation.robot.kinematics import (
+    Kinematics, inverse, pose_matrix, pose_vector, rotation_labels, rotation_matrix, transform,
+)
+from starVLA.simulation.runtime import Actions
+
+
+def robot(uid):
+    if uid != "piper_x":
+        pytest.importorskip("mani_skill")
+    r = embodiment(uid)
+    if not r.urdf.exists():
+        pytest.skip("请先准备本体资产")
+    return r
+
+
+def sample(r):
+    q = r.limits[:, :2].mean(axis=1)
+    return np.r_[q, r.finger_targets(.25), [.35, -.15, .4], [.5, .5, .5, .5]]
+
+
+BASE = [.3, -.2, .1, .7071067811865476, 0., 0., .7071067811865476]
+ROBOTS = ["panda_wristcam", "piper_x"]
+
+
+@pytest.mark.parametrize("uid", ROBOTS)
+def test_spec_and_finger_signs(uid):
+    r = robot(uid)
+    data = describe(r, "pd_joint_pos", 50, BASE)
+    assert validate_spec(data, uid, "pd_joint_pos", 50) == r
+    assert data["dt"] == .02
+    bad = deepcopy(data)
+    bad["robot"]["arm"][:2] = bad["robot"]["arm"][1::-1]
+    with pytest.raises(ValueError):
+        validate_spec(bad, uid, "pd_joint_pos", 50)
+    with pytest.raises(ValueError):
+        ActionCodec(bad, ActionFormat("joint"))
+    with pytest.raises(ValueError):
+        validate_spec(data, uid, "pd_ee_delta_pose", 50)
+    with pytest.raises(ValueError):
+        validate_spec(data, uid, "pd_joint_pos", 25)
+    full = .08 if uid == "panda_wristcam" else .10
+    width = np.array([0., full/2, full])
+    targets = r.finger_targets(r.gripper_command(width))
+    np.testing.assert_allclose(r.opening(targets), width, atol=1e-8)
+    np.testing.assert_allclose(targets[:, 1], r.mimic*targets[:, 0])
+    np.testing.assert_allclose(r.opening(r.finger_targets([-2, 2])), [0, full], atol=1e-8)
+    with pytest.raises(ValueError):
+        r.finger_targets(np.nan)
+    np.testing.assert_allclose(r.flange_from_tcp[2, 3], .1034 if r.dof == 7 else .1345)
+    np.testing.assert_allclose(inverse(r.flange_from_tcp) @ r.flange_from_tcp, np.eye(4), atol=1e-12)
+
+
+@pytest.mark.parametrize("kind", ["rotvec", "rotation_6d", "quat_wxyz", "euler_xyz"])
+def test_rotation_conventions(kind):
+    vectors = np.array([[0., 0., 0.], [np.pi-1e-7, 0., 0.], [-.3, .1, 1.1]])
+    rot = rotation_matrix(vectors, "rotvec")
+    np.testing.assert_allclose(rotation_matrix(rotation_labels(rot, kind), kind), rot, atol=1e-7)
+    q = rotation_labels(rot, "quat_wxyz")
+    np.testing.assert_allclose(rotation_matrix(-q, "quat_wxyz"), rot, atol=1e-7)
+    with pytest.raises(ValueError):
+        rotation_matrix([1, 0, 0, 2, 0, 0], "rotation_6d")
+
+
+@pytest.mark.parametrize("uid", ROBOTS)
+@pytest.mark.parametrize("space", ["joint", "eef"])
+@pytest.mark.parametrize("rep", ["absolute", "relative"])
+def test_physical_action_windows_and_invalid_inputs(uid, space, rep):
+    r = robot(uid)
+    fmt = ActionFormat(space, rep)
+    spec = describe(r, fmt.controller, 50, BASE)
+    codec = ActionCodec(spec, fmt)
+    state = sample(r)
+    x = np.tile(state, (77, 1))
+    x[:, 0] += np.arange(len(x))*.001
+    x[:, r.qdim] += np.arange(len(x))*.001
+    rng = np.random.default_rng(7)
+    raw = rng.uniform(-.3, .3, (len(x), r.dof+1 if space == "joint" else 7))
+    if space == "joint":
+        raw[:, :-1] = x[:, :r.dof] + raw[:, :-1]*.01
+    original = raw.copy()
+    targets = native_targets(spec, x, raw)
+    np.testing.assert_array_equal(raw, original)
+    for h in (10, 24, 50):
+        ix = np.arange(7)[:, None]+np.arange(h)
+        labels = codec.encode(targets[ix], x[:7])
+        decoded = codec.decode(labels, x[:7])
+        np.testing.assert_allclose(decoded, targets[ix], atol=1e-7)
+        np.testing.assert_allclose(codec.control(decoded[2, 4], x[6]), raw[6], atol=1e-7)
+        np.testing.assert_allclose(labels[..., -1], raw[ix, -1])
+        if rep == "relative":
+            assert not np.allclose(labels[2, 4], labels[3, 3])
+    binary = ActionCodec(spec, ActionFormat(space, rep, gripper="binary"))
+    np.testing.assert_array_equal(binary.encode(targets, state)[:, -1], np.where(raw[:, -1] > 0, 1, -1))
+    with pytest.raises(ValueError):
+        codec.decode(np.full((2, codec.dim), np.nan), state)
+    with pytest.raises(ValueError):
+        codec.decode(np.zeros((2, codec.dim+1)), state)
+    with pytest.raises(ValueError):
+        codec.encode(targets, x)
+    guard = CommandGuard(codec)
+    with pytest.raises(ValueError):
+        guard.command(np.full(codec.target_dim, np.inf), state)
+    if space == "joint":
+        bad = targets[0].copy()
+        bad[0] = r.limits[0, 1]+.2
+        assert guard.command(bad, state) is None and guard.counts["joint_limit"] == 1
+        bad[0] = state[0]+.5
+        limited = guard.command(bad, state)
+        assert limited[0] == pytest.approx(state[0]+r.limits[0, 2]/50)
+        assert guard.counts["velocity_limited"] == 1
+    else:
+        far = targets[0].copy()
+        far[0] += 2
+        assert np.max(np.abs(guard.command(far, state))) <= 1.
+        assert guard.counts["delta_limited"] == 1
+    assert np.isfinite(guard.command(targets[0], state)).all()
+
+
+@pytest.mark.parametrize("uid", ROBOTS)
+def test_relative_frames_and_delayed_replacement(uid):
+    r = robot(uid)
+    s = describe(r, "pd_ee_delta_pose", 50, BASE)
+    x = sample(r)
+    ref = inverse(pose_matrix(s["world_from_base"])) @ pose_matrix(x[r.qdim:])
+    dp = np.array([.02, .01, -.01])
+    inc = rotation_matrix([.05, -.01, .02], "rotvec")
+    goal = transform(ref[:3, 3]+dp, inc @ ref[:3, :3])
+    t = np.r_[pose_vector(goal), -.4]
+    block = np.tile(t, (6, 1))
+    base = ActionCodec(s, ActionFormat("eef"))
+    tool = ActionCodec(s, ActionFormat("eef", frame="tool"))
+    original = base.encode(block, x)
+    np.testing.assert_allclose(original[0, :3], dp)
+    np.testing.assert_allclose(rotation_matrix(original[0, 3:9], "rotation_6d"), inc, atol=1e-7)
+    local = tool.encode(block, x)
+    np.testing.assert_allclose(local[0, :3], ref[:3, :3].T @ dp)
+    np.testing.assert_allclose(tool.decode(local, x), block, atol=1e-7)
+    np.testing.assert_allclose(pose_matrix(block[0, :7]), ref @ (inverse(ref) @ goal), atol=1e-7)
+
+    def policy(obs):
+        return original
+
+    policy.codec = base
+    cfg = dict(mode="realtime_async", control=s["controller"], delay_ms=0, horizon=6, refresh=6)
+    actions = Actions(policy, cfg)
+    try:
+        obs = dict(step=1, state_tick=5, state=x)
+        result = actions.infer(obs)
+        actions.accept(result, 4)
+        moved = x.copy()
+        moved[r.qdim+1] += .01
+        action, source = actions.get(dict(step=4, state=x, current_state=moved))
+        assert source == 1 and actions.events[-1]["expired"] == 3
+        assert actions.events[-1]["anchor_tick"] == 5
+        np.testing.assert_allclose(action, base.control(t, moved), atol=1e-6)
+        actions.accept(actions.infer(dict(step=5, state_tick=50, state=moved)), 5)
+        action, source = actions.get(dict(step=5, current_state=moved))
+        assert source == 5 and actions.events[-1]["anchor_tick"] == 50
+        np.testing.assert_allclose(action, base.control(t, x), atol=1e-6)
+        actions.queue.clear()
+        held, source = actions.get(dict(step=6))
+        np.testing.assert_allclose(held, [0]*6+[-.4])
+        assert source == -1
+    finally:
+        actions.close()
+
+
+@pytest.mark.parametrize("uid", ROBOTS)
+def test_native_delta_reference_and_grip(uid):
+    r = robot(uid)
+    x = np.tile(sample(r), (2, 1))
+    x[1, 0] += .003
+    a = np.tile([.1]+[0.]*(r.dof-1)+[.65], (2, 1))
+    measured = native_targets(describe(r, "pd_joint_delta_pos", 50, BASE), x, a)
+    previous = native_targets(describe(r, "pd_joint_target_delta_pos", 50, BASE), x, a)
+    assert measured[1, 0]-x[0, 0] == pytest.approx(.013)
+    assert previous[1, 0]-x[0, 0] == pytest.approx(.020)
+    np.testing.assert_allclose(measured[:, -1], .65)
+    a = np.tile([.1, 0, 0, 1., 1., 1., -.5], (2, 1))
+    previous = native_targets(describe(r, "pd_ee_target_delta_pose", 50, BASE), x, a)
+    measured = native_targets(describe(r, "pd_ee_delta_pose", 50, BASE), x, a)
+    np.testing.assert_allclose(previous[1, :3]-measured[1, :3], [.01, 0, 0], atol=1e-8)
+    delta = rotation_matrix(np.full(3, -.1/np.sqrt(3)), "euler_xyz")
+    np.testing.assert_allclose(pose_matrix(previous[1, :-1])[:3, :3],
+                               delta @ pose_matrix(measured[1, :-1])[:3, :3], atol=1e-7)
+
+
+@pytest.mark.parametrize("uid", ROBOTS)
+def test_fk_ik_offline_guards(uid):
+    pytest.importorskip("sapien")
+    r = robot(uid)
+    kin = Kinematics(r)
+    q = sample(r)[:r.dof]
+    t = kin.fk(q)
+    assert kin.ik(t, q, timeout_ms=0.).reason == "timeout"
+    with pytest.raises(ValueError):
+        kin.fk(np.zeros(r.dof+1))
+    with pytest.raises(ValueError):
+        kin.ik(np.full((4, 4), np.nan), q)
+    with pytest.raises(ValueError):
+        kin.ik(np.diag([1., 1., -1., 1.]), q)
+    assert kin.ik(t, r.limits[:, 1]+.1).reason == "initial_limit"
+    singular = np.array(
+        [1.532674509, -6.66e-9, 1.8868164, -.30876812355, -2.65857283, 3.7025, 1.46097039]
+        if r.dof == 7 else [1.3150963, 2.41227423, -2.838079805, -.145673318, -.37548015, 2.44712204])
+    reject = kin.ik(kin.fk(singular), singular)
+    assert reject.q is None and reject.reason == "singular"
+    far = t.copy()
+    far[0, 3] = 6.
+    assert kin.ik(far, q).q is None
+    close = kin.fk(q+.03)
+    assert kin.ik(close, q, dt=.0001).reason == "velocity"
+    result = kin.ik(close, q)
+    assert result.reason == "ok"
+    assert result.translation_m < .0002 and result.angle_rad < np.deg2rad(.02)
+    # 构造关节接近边界但物理可达的样例，验证裸逆解不能直接下发。
+    seed, goal = (
+        ([-.1142, -1.7608, -2.7237, -1.5842, 2.8581, 3.3735, -1.993],
+         [-.2713, -1.7297, -2.7414, -1.4738, 2.8963, 3.3593, -1.8898]) if r.dof == 7 else
+        ([-.5092, 2.6917, -2.3009, .6195, 1.5513, 1.6867],
+         [-.3404, 2.6562, -2.422, .5595, 1.5523, 1.8637]))
+    target = kin.fk(goal)
+    assert kin.ik(target, seed, bounded=False).reason == "joint_limit"
+    retry = kin.ik(target, seed, timeout_ms=500)
+    assert retry.bounded and retry.reason == "ok"
+    assert ((r.limits[:, 0] <= retry.q) & (retry.q <= r.limits[:, 1])).all()
+
+
+def test_native_solver_guard_is_scoped(monkeypatch):
+    torch = pytest.importorskip("torch")
+    r = robot("piper_x")
+    cfg = describe(r, "pd_ee_delta_pose", 50, BASE)
+    guard = CommandGuard(ActionCodec(cfg, ActionFormat("eef")))
+    q = torch.tensor(sample(r)[:r.dof])[None, :]
+
+    class Solver:
+        def compute_ik(self, value):
+            return value
+
+    solver = Solver()
+    arm = SimpleNamespace(kinematics=solver, qpos=q)
+    env = SimpleNamespace(agent=SimpleNamespace(controller=SimpleNamespace(controllers={"arm": arm})))
+    with pytest.raises(RuntimeError, match="中断"):
+        with ms.guarded_ik(env, guard):
+            assert solver.compute_ik(None) is None
+            assert solver.compute_ik(q*np.nan) is None
+            assert solver.compute_ik(q+10) is None
+            np.testing.assert_allclose(solver.compute_ik(q).numpy(), q.numpy())
+            raise RuntimeError("中断")
+    assert guard.counts == {"ik_failed": 1, "ik_nonfinite": 1, "joint_limit": 1}
+    assert "compute_ik" not in vars(solver)
+    assert solver.compute_ik(q) is q
+
+    # 归档回放没有模型对象，必须从元数据恢复限速器，且逐回合复位。
+    params = dict(ik_guard_version=1, robot_spec=cfg, actual_control=cfg["controller"])
+    expected = q + torch.tensor(r.limits[:, 2]*cfg["dt"])
+    for _ in range(2):
+        with ms.guarded_ik(env, cfg=params) as replay:
+            np.testing.assert_allclose(solver.compute_ik(q+.3).numpy(), expected.numpy())
+            assert replay.counts == {"velocity_limited": 1}
+            assert solver.compute_ik(None) is None and replay.last is None
+            np.testing.assert_allclose(solver.compute_ik(q).numpy(), q.numpy())
+    with monkeypatch.context() as patch:
+        import time
+        clock = iter([0., .03])
+        patch.setattr(time, "perf_counter", lambda: next(clock))
+        with ms.guarded_ik(env, guard):
+            guard.begin_step()
+            assert solver.compute_ik(q) is None
+            assert guard.events == ["ik_timeout"] and guard.rejected
+    guard.begin_step()
+    assert not guard.rejected and not guard.events and guard.counts["ik_timeout"] == 1
+    with pytest.raises(ValueError):
+        with ms.guarded_ik(env, cfg=dict(params, ik_guard_version=2)):
+            pytest.fail("不应执行未知的 IK 保护版本")
+
+
+def test_same_size_different_robot_and_legacy_units():
+    # 两种七维命令分属不同本体和控制器，不应根据长度推断语义。
+    panda = describe(robot("panda_wristcam"), "pd_ee_delta_pose", 50, BASE)
+    piper = describe(robot("piper_x"), "pd_joint_pos", 50, BASE)
+    with pytest.raises(ValueError):
+        validate_spec(panda, "piper_x", "pd_joint_pos", 50)
+    with pytest.raises(ValueError):
+        validate_spec(piper, "panda_wristcam", "pd_ee_delta_pose", 50)
+    with pytest.raises(ValueError):
+        CommandGuard(ActionCodec(piper, ActionFormat("eef")))
+    with pytest.raises(ValueError):
+        rotation_matrix([0., 0., 0.], "xyz_degrees")
+
+
+def test_delayed_xyz_example():
+    r = robot("panda_wristcam")
+    spec = describe(r, "pd_ee_delta_pose", 50, [0, 0, 0, 1, 0, 0, 0])
+    codec = ActionCodec(spec, ActionFormat("eef"))
+    x = sample(r)
+    x[r.qdim] = .30
+    targets = np.tile(np.r_[x[r.qdim:], -.5], (4, 1))
+    targets[:, 0] = [.31, .32, .34, .35]
+    labels = codec.encode(targets, x)
+    np.testing.assert_allclose(labels[:, 0], [.01, .02, .04, .05])
+    delayed = x.copy()
+    delayed[r.qdim] = .315
+    decoded = codec.decode(labels, x)
+    assert codec.control(decoded[2], delayed)[0]*spec["scale"] == pytest.approx(.025)
+
+
+def _run_targets(env, cfg, codec, targets, seed):
+    """用真实动作队列执行已知物理目标，逐步反馈实测状态，不写回参考轨迹。"""
+    def policy(obs):
+        idx = np.minimum(np.arange(cfg["horizon"])+obs["step"], len(targets)-1)
+        return codec.encode(targets[idx], obs["state"])
+
+    policy.codec = codec
+    env.reset(seed=seed)
+    ms.check_base(env, cfg)
+    initial = env.get_state().cpu().numpy().copy()
+    frames = []
+    actions = Actions(policy, cfg, ms.action_layout(env, cfg))
+    try:
+        with ms.guarded_ik(env, actions.guard):
+            for k in range(len(targets)):
+                x = ms.state(env)
+                obs = dict(step=k, state=x, state_tick=k*cfg["physics_hz"]//cfg["control_hz"], current_state=x)
+                action, source = actions.get(obs)
+                assert source >= 0 and np.isfinite(action).all()
+                frames.append((obs, action))
+                ms.step(env, action, cfg)
+    finally:
+        actions.close()
+    assert env.evaluate()["success"].item()
+    assert set(actions.guard.counts) <= {"velocity_limited"}
+    if codec.fmt.space == "eef":
+        from starVLA.simulation.evaluator import verify
+        replay = verify(env, seed, initial, frames, dict(cfg, ik_guard_version=1))
+        assert replay["replay_success"], replay
+    return np.stack([o["state"] for o, _ in frames]), dict(actions.guard.counts)
+
+
+@pytest.mark.skipif(os.getenv("STARVLA_TEST_PHYSICS") != "1", reason="需要 ManiSkill 和 Vulkan")
+@pytest.mark.parametrize("name,folder", [("panda", "feedback"), ("piper_x", "piper_x")])
+@pytest.mark.parametrize("space", ["joint", "eef"])
+def test_control_matrix(name, folder, space):
+    """每个本体和动作空间均执行两种表示、两个种子。缺少本地示范时显式跳过。"""
+    import yaml
+    from examples.simBenchmarks.ManiSkill import tasks
+    from examples.simBenchmarks.ManiSkill.configs import CONFIG_DIR, resolve_config
+
+    dataset = Path(os.getenv("STARVLA_TEST_DEMOS", "playground/Datasets/maniskill_io_261227_1634")) / folder
+    if not (dataset/"meta/starvla.json").is_file():
+        pytest.skip("需要 Phase 0 的 feedback 和 piper_x 示范")
+    pq = pytest.importorskip("pyarrow.parquet")
+    meta = json.loads((dataset/"meta/starvla.json").read_text())
+    table = pq.read_table(dataset/"data", columns=["observation.current_state", "action", "episode_index"])
+    state = np.array(table["observation.current_state"].to_pylist())
+    raw = np.array(table["action"].to_pylist())
+    labels = table["episode_index"].to_numpy()
+    assert set(labels) == {0, 1}
+    raw_cfg = yaml.safe_load((CONFIG_DIR/f"{name}.yaml").read_text())
+    cfg = resolve_config(raw_cfg, dict(mode="step", control=ActionFormat(space).controller))
+    env = tasks.make(cfg)
+    try:
+        ms.configure(env, cfg)
+        live = cfg["robot_spec"]
+        r = robot(meta["robot_type"])
+        spec = describe(r, meta["actual_control"], meta["control_hz"], live["world_from_base"])
+        for i in range(2):
+            x, a = state[labels == i], raw[labels == i]
+            seed = meta["seed"]+i
+            native = native_targets(spec, x, a)
+            source = ActionCodec(spec, ActionFormat(space))
+            targets = source.convert(native, x)
+            reference = None
+            for rep in ("absolute", "relative"):
+                codec = ActionCodec(live, ActionFormat(space, rep))
+                code = codec.encode(targets, x[0])
+                decoded = codec.decode(code, x[0])
+                np.testing.assert_allclose(decoded, targets, atol=1e-6, rtol=0)
+                if live["controller"] == spec["controller"]:
+                    recovered = [codec.control(t, y) for t, y in zip(decoded, x, strict=True)]
+                    np.testing.assert_allclose(recovered, a, atol=2e-6, rtol=0)
+                path, counts = _run_targets(env, cfg, codec, targets, seed)
+                np.testing.assert_allclose(path[0], x[0], atol=1e-6, rtol=0)
+                tcp = path[:, r.qdim:r.qdim+3]
+                mm = np.linalg.norm(tcp-x[:, r.qdim:r.qdim+3], axis=1)*1000
+                if reference is None:
+                    reference = tcp
+                pair = float(np.max(np.linalg.norm(tcp-reference, axis=1))*1000)
+                print("MATRIX", json.dumps(dict(robot=r.uid, space=space, representation=rep, seed=seed,
+                                                steps=len(x), tcp_mm=np.quantile(mm, [.5, .95, 1]).tolist(),
+                                                pair_mm=pair, guard=counts)))
+                # 限速会改变专家轨迹，绝对与相对两种表示应给出近似相同的路径。
+                assert pair < .1 and mm.max() < 10 and np.median(mm) < 1
+    finally:
+        env.close()
+
+
+@pytest.mark.skipif(os.getenv("STARVLA_TEST_PHYSICS") != "1", reason="需要 ManiSkill 和 Vulkan")
+@pytest.mark.parametrize("name,mode", [
+    (name, mode) for name in ("panda", "piper_x")
+    for mode in ("pd_joint_pos", "pd_joint_delta_pos", "pd_ee_delta_pose")
+] + [("panda", mode) for mode in ("pd_joint_target_delta_pos", "pd_ee_pose", "pd_ee_target_delta_pose")])
+def test_native_controller_target(name, mode):
+    """与控制器内部实际收到的目标比对，避免用自己的编码器互相证明。"""
+    import yaml
+    from examples.simBenchmarks.ManiSkill import tasks
+    from examples.simBenchmarks.ManiSkill.configs import CONFIG_DIR, resolve_config
+
+    raw = yaml.safe_load((CONFIG_DIR/f"{name}.yaml").read_text())
+    cfg = resolve_config(raw, dict(mode="step", control=mode))
+    env = tasks.make(cfg)
+    try:
+        ms.configure(env, cfg)
+        env.reset(seed=23)
+        ms.check_base(env, cfg)
+        s = cfg["robot_spec"]
+        r = robot(s["robot"]["uid"])
+        arm = env.agent.controller.controllers["arm"]
+        fingers = env.agent.controller.controllers["gripper"]
+        zero = ms.action_layout(env, cfg)["neutral"]
+        states, commands = [], []
+        for i, grip in enumerate((-1., .15, 1.)):
+            a = zero.copy()
+            if s["space"] == "joint":
+                a[:2] += np.array([.002, -.003])*(i+1)
+            else:
+                a[:3] += [.002, -.003, .001]
+                a[3:6] += [.01, .02, -.03] if i == 0 else [-.03, .01, .02]
+            a[-1] = grip
+            states.append(ms.state(env))
+            commands.append(a)
+            ms.step(env, a, cfg)
+            target = native_targets(s, states, commands)[-1]
+            if s["space"] == "joint":
+                np.testing.assert_allclose(ms._array(arm._target_qpos), target[:-1], atol=2e-6, rtol=0)
+            else:
+                actual = pose_matrix(ms._array(arm._target_pose.raw_pose))
+                np.testing.assert_allclose(actual, pose_matrix(target[:-1]), atol=2e-6, rtol=0)
+            np.testing.assert_allclose(ms._array(fingers._target_qpos), r.finger_targets(grip), atol=1e-6)
+        env.reset(seed=23)
+        np.testing.assert_allclose(ms.action_layout(env, cfg)["neutral"], zero, atol=1e-6)
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("column", [False, True])
+def test_lerobot_target_columns_and_anchor(column):
+    omega = pytest.importorskip("omegaconf").OmegaConf
+    from examples.simBenchmarks.ManiSkill.train import physical_targets, window_stats
+
+    r = robot("piper_x")
+    spec = describe(r, "pd_joint_pos", 50, BASE)
+    x = np.tile(sample(r), (9, 1))
+    x[:, 0] += np.arange(len(x))*.01
+    a = np.column_stack([x[:, :r.dof]+.001, np.full(len(x), .4)])
+    names = list(r.arm + r.fingers) + ["x", "y", "z", "w", "qx", "qy", "qz"]
+    commands = list(r.arm) + ["grip"]
+    meta = dict(robot_type=r.uid, actual_control=spec["controller"], control_hz=50, robot_spec=spec,
+                state_names=names, action_names=commands)
+    features = {"observation.state": {"names": names}, "action": {"names": commands}}
+    data = SimpleNamespace(meta=SimpleNamespace(info=dict(robot_type=r.uid), features=features))
+    d = dict(fps=50, simulation=meta, action=dict(space="joint"))
+    cfg = omega.create(dict(framework={}, datasets=dict(vla_data=d)))
+    width = r.opening(x[:, r.dof:r.qdim])
+    cols = {"action": a, "observation.current_state": x, "controller.target": a.copy(),
+            "observation.gripper_width": width[:, None] if column else width}
+    # 模拟相机落后一个物理采样。控制目标由当时状态重建，标签原点取实际请求。
+    anchors = x[np.maximum(np.arange(len(x))-1, 0)]
+    bounds = [(0, 5), (5, 9)]
+    codec, targets = physical_targets(data, cfg, cols, bounds, anchors)
+    np.testing.assert_allclose(codec.encode(targets[1:4], anchors[1])[:, 0], [.011, .021, .031])
+    before = window_stats(codec, targets, anchors, [0, 1, 2], 3)
+    targets[5:] += 100
+    assert window_stats(codec, targets, anchors, [0, 1, 2], 3) == before
+    cols["controller.target"][5, 0] += 1.
+    with pytest.raises(ValueError, match="controller.target"):
+        physical_targets(data, cfg, cols, bounds, anchors)
+    cols["controller.target"] = a.copy()
+    width[0] += .01
+    with pytest.raises(ValueError, match="夹爪"):
+        physical_targets(data, cfg, cols, bounds, anchors)

@@ -85,6 +85,28 @@ def controller_for(env, cfg, seed):
     return ms.factory(name)(env, cfg)
 
 
+def checkpoint_codec(data, cfg):
+    """训练示范和执行器可以使用不同原生动作，两端必须指向同一物理本体。"""
+    from omegaconf import OmegaConf
+    from .robot.action import ActionCodec, ActionFormat, validate_spec
+
+    fmt = ActionFormat(**data.action)
+    if cfg["actual_control"] != fmt.controller:
+        raise ValueError(f"当前模型的 {fmt.space} 动作需要 --control {fmt.controller}")
+    trained = OmegaConf.to_container(data.simulation, resolve=True)
+    for meta in (trained, cfg):
+        validate_spec(meta.get("robot_spec"), meta["robot_type"], meta["actual_control"], meta["control_hz"])
+    if (trained["robot_type"] != cfg["robot_type"] or trained["state_names"] != cfg["state_names"]
+            or list(trained["cameras"].items()) != list(cfg["cameras"].items())
+            or trained["control_hz"] != cfg["control_hz"]):
+        raise ValueError("模型和运行环境的本体、状态、相机或频率不一致")
+    from .robot.kinematics import pose_matrix
+    if not np.allclose(pose_matrix(trained["robot_spec"]["world_from_base"]),
+                       pose_matrix(cfg["robot_spec"]["world_from_base"]), atol=1e-6):
+        raise ValueError("权重与运行环境基座位姿不一致")
+    return ActionCodec(cfg["robot_spec"], fmt)
+
+
 def load_policy(checkpoint, cfg):
     """校验 ACT 权重与仿真配置，返回按单次观测生成动作块的策略。"""
     import torch
@@ -96,6 +118,7 @@ def load_policy(checkpoint, cfg):
     weights = torch.load(checkpoint, map_location="cpu", weights_only=True)
     periods, mode, red_view = [], "native", None
     qpos_only = False
+    codec = None
     if "framework" in weights:  # 兼容初版 act.pt
         f, fps, norm = weights["framework"], weights["fps"], None
         weights = weights["model"]
@@ -112,7 +135,11 @@ def load_policy(checkpoint, cfg):
         red_view = d.get("initial_red_view")
         if red_view and red_view not in cfg["cameras"]:
             raise ValueError(f"缺少首帧参照相机 {red_view}")
-        if mode != "native":
+        if "action" in d:
+            if mode != "native" or red_view or qpos_only:
+                raise ValueError("模型的版本化动作与旧版配置冲突")
+            codec = checkpoint_codec(d, cfg)
+        elif mode != "native":
             check_tcp_layout(cfg["state_names"], cfg["action_names"], cfg["robot_type"], cfg["alignment"])
             if cfg["actual_control"] != "pd_ee_delta_pose":
                 raise ValueError("末端目标权重需要 pd_ee_delta_pose 控制器")
@@ -125,11 +152,12 @@ def load_policy(checkpoint, cfg):
     if qpos_only and (mode != "native" or red_view):
         raise ValueError("官方 qpos 数据只支持原生控制动作与关节观测")
     cameras = list(cfg["cameras"].values()) if qpos_only else list(cfg["cameras"])
-    if (f["action_dim"] != len(cfg["action_names"]) or f["state_dim"] != expected_dim
+    action_dim = codec.dim if codec else len(cfg["action_names"])
+    if (f["action_dim"] != action_dim or f["state_dim"] != expected_dim
             or len(cameras) != len(f["image_keys"]) or set(cameras) != set(f["image_keys"])
             or (not qpos_only and cameras != list(f["image_keys"]))):
         raise ValueError("权重与当前动作、本体状态或相机顺序不匹配")
-    if norm and "simulation" in d:
+    if norm and not codec and "simulation" in d:
         ms.check_interface(d.simulation, cfg)
     order = [cameras.index(key) for key in f["image_keys"]]
     f["pretrained_backbone_weights"] = None
@@ -162,6 +190,8 @@ def load_policy(checkpoint, cfg):
         if norm:
             a = normalize(a, norm["action"], inverse=True)
         return relative_tcp_chunk(a, anchor, inverse=True) if anchor is not None else a
-    if mode != "native":
+    if codec:
+        predict.codec = codec
+    elif mode != "native":
         predict.to_control = tcp_control
     return predict

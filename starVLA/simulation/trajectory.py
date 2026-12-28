@@ -254,6 +254,9 @@ def merge_native(paths, out):
     for archive in archives:
         if archive.env_info != first.env_info or any(row["control_mode"] != control for row in archive.rows):
             raise ValueError("合并要求同一任务、场景配置、机器人、控制器和观测格式")
+        for field in ("robot_spec", "ik_guard_version"):
+            if first.recorded.get(field) != archive.recorded.get(field):
+                raise ValueError(f"合并的轨迹 {field} 不一致")
         if archive.recorded and first.recorded:
             ms.check_interface(first.recorded, archive.recorded)
             if first.recorded.get("instruction") != archive.recorded.get("instruction"):
@@ -311,6 +314,7 @@ def replay_official(source, cfg, make, out, *, target_control=None, rgb=False):
     target = dict(cfg)
     if target_control:
         target["control"] = target_control
+        target.pop("ik_guard_version", None)
     with ExitStack() as stack:
         original = None
         if target_control:
@@ -334,9 +338,15 @@ def replay_official(source, cfg, make, out, *, target_control=None, rgb=False):
         data = stack.enter_context(source.open())
         for row in source.rows:
             source.read(data, row, original if original is not None else env, require_success=True)
-        result = official.replay_cpu_sim(args, recorded, original, None, deepcopy(source.rows), data)
-        if result.successful_replays != len(source.rows):
-            raise RuntimeError(f"官方重放只通过 {result.successful_replays}/{len(source.rows)}，未发布数据集")
+        # 原生策略按原方式批量重放。带保护的末端策略每回合从实测关节重建限速器。
+        batches = [[r] for r in source.rows] if "ik_guard_version" in cfg else [source.rows]
+        successes = 0
+        for batch in batches:
+            with ms.guarded_ik(original if original is not None else env, cfg=cfg):
+                result = official.replay_cpu_sim(args, recorded, original, None, deepcopy(batch), data)
+            successes += result.successful_replays
+        if successes != len(source.rows):
+            raise RuntimeError(f"官方重放只通过 {successes}/{len(source.rows)}，未发布数据集")
     replayed = Trajectories(out)
     if len(replayed.rows) != len(source.rows):
         raise RuntimeError("官方回放输出数量不符")
