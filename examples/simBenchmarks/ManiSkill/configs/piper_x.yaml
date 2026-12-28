@@ -1,0 +1,24 @@
+# 六轴绝对位置 + 归一化夹爪。基座位于世界坐标 (-0.38, 0, 0)。
+env_id: StarVLA-Tabletop-v1
+robot: piper_x
+control: pd_joint_pos
+mode: step
+physics_hz: 500
+control_hz: 50
+camera_hz: 20
+policy: table
+steps: 361
+stop_on_done: false
+instruction: Place the blue cube on the target.
+env_kwargs:
+  objective: place
+  spawn: [0, -0.08, 0.02]
+  jitter: [0.018, 0.018]
+  goal: [0, 0.14, 0.02]
+  tolerance: 0.04
+  item:
+    shape: box
+    half_size: [0.02, 0.02, 0.02]
+    color: [0.09, 0.44, 0.95, 1.0]
+    density: 600
+    friction: 0.7

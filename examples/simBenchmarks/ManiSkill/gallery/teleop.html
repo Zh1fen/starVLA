@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>ManiSkill · 逐步遥操作</title>
+<style>
+*{box-sizing:border-box}body{font:15px/1.5 system-ui,sans-serif;margin:0;background:#0c151f;color:#e5eff5}
+main{max-width:1240px;margin:auto;padding:28px}header,footer,.group,.row,.line{display:flex;align-items:center;gap:12px}
+header,footer,.line{justify-content:space-between;flex-wrap:wrap}h1{font-size:24px;margin:0}h2{font-size:17px;margin:0}
+section{background:#132435;padding:20px;border:1px solid #284055;border-radius:16px;min-width:0}
+.panel{display:grid;grid-template-columns:1fr minmax(320px,400px);gap:18px;margin:22px 0}
+.muted,small{color:#a4bbd2}#status{font-weight:600;color:#85c8ff}#status.ready{color:#53e7ba}
+#images{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:12px;margin:18px 0}
+figure{margin:0}img{width:100%;display:block;border-radius:10px}figcaption{margin-top:6px;color:#a4bbd2}
+#task{font-size:16px;margin:10px 0;overflow-wrap:anywhere}
+button,input,select{font:inherit;color:#edf5ff;border:1px solid #37546d;background:#203851;padding:9px 14px;border-radius:8px}
+button{cursor:pointer;font-weight:600}button:hover:enabled{background:#345476}button:disabled{opacity:.4;cursor:default}
+.primary,.primary:hover:enabled{background:#60e6bf;color:#073629;border-color:#60e6bf}
+.row{gap:7px;margin:10px 0}.row label{flex:1;overflow-wrap:anywhere}.row input{width:100px;padding:7px;font:14px monospace}
+.row button{font-size:18px;width:38px;padding:4px}.row output{min-width:60px;font-size:12px;color:#a4bbd2}
+#controls{margin:20px 0}.group{flex-wrap:wrap}#error{color:#ffbb8b;min-height:24px}
+progress{width:100%;height:8px;accent-color:#64e3c0}.brand{font-size:12px;letter-spacing:2px;color:#69d7c0}
+@media(max-width:840px){.panel{grid-template-columns:1fr}main{padding:13px}section{padding:14px}}
+</style>
+<main>
+<header><div><div class="brand">STARVLA ／ MANISKILL</div><h1>逐步遥操作</h1></div><div id="status">等待环境</div></header>
+<div class="panel">
+<section><div class="line"><h2 id="robot">相机画面</h2><span class="muted" id="counter"></span></div>
+<p id="task"></p><div id="images"></div><progress id="progress" value="0" max="1"></progress>
+<div class="line"><small id="step"></small><small id="seed"></small></div>
+<p class="muted">每次执行后更新画面。等待输入时物理时钟暂停。成功后可保存本回合，最终入库还要通过动作回放。</p>
+</section>
+<section><div class="line"><h2>控制指令</h2><span class="muted" id="mode"></span></div>
+<div id="controls"></div>
+<div class="line"><label>连续步数 <select id="repeat"><option>1</option><option>2</option><option>5</option><option>10</option></select></label>
+<button id="stepBtn" class="primary" disabled>执行 ↵</button></div>
+<p class="muted">用 − / ＋ 调整数值或直接输入。执行后，绝对指令保留，增量回到中性值。</p>
+</section>
+</div>
+<div id="error" role="alert"></div>
+<footer><div class="group"><button id="view">刷新</button><button id="restart" disabled>重录</button><button id="quit" disabled>结束采集</button></div>
+<button id="save" class="primary" disabled>保存成功回合</button></footer>
+</main>
+<script>
+const el=id=>document.getElementById(id), key=location.hash.slice(1);
+let state=null, busy=false, done=false;
+function buttons(){
+  for(const id of ['stepBtn','view','restart','save','quit']) el(id).disabled=busy||done||(!state&&id!=='view');
+  el('save').disabled ||= !state?.success;
+  el('stepBtn').disabled ||= state?.step>=state?.limit;
+}
+function paint(s){
+  state=s;
+  el('status').textContent=s.success?'任务成功 · 可以提交':'手动控制';
+  el('status').className=s.success?'ready':'';
+  el('robot').textContent=s.robot;
+  el('mode').textContent=typeof s.control==='string'?s.control:'多臂控制';
+  el('counter').textContent='已提交 '+s.saved+' / '+s.total;
+  el('task').textContent=s.task;
+  el('seed').textContent='种子 '+s.seed;
+  el('step').textContent='控制步 '+s.step+' / '+s.limit;
+  el('progress').max=s.limit;el('progress').value=s.step;
+  el('images').replaceChildren();
+  for(const [name,jpg] of Object.entries(s.images)){
+    const fig=document.createElement('figure'),image=new Image(),cap=document.createElement('figcaption');
+    image.src='data:image/jpeg;base64,'+jpg;image.alt=name;cap.textContent=name;
+    fig.append(image,cap);el('images').append(fig);
+  }
+  el('controls').replaceChildren();
+  s.names.forEach((name,i)=>{
+    const row=document.createElement('div'),label=document.createElement('label'),field=document.createElement('input');
+    row.className='row';label.htmlFor=field.id='a'+i;label.textContent=name;row.append(label);
+    const step=(s.high[i]-s.low[i])/100;
+    field.type='number';field.min=s.low[i];field.max=s.high[i];field.step='any';field.value=s.action[i];
+    field.title='范围 '+s.low[i]+' ～ '+s.high[i];
+    for(const k of [-1,1]){
+      const b=document.createElement('button');
+      b.textContent=k<0?'−':'＋';b.setAttribute('aria-label',name+(k<0?' 减小':' 增大'));
+      b.onclick=()=>{field.value=Math.min(s.high[i],Math.max(s.low[i],+(Number(field.value)+k*step).toFixed(6)))};
+      if(k===1)row.append(field);row.append(b);
+    }
+    const badge=document.createElement('output');badge.textContent=s.keep[i]?'保持':'回中';
+    row.append(badge);el('controls').append(row);
+  });
+}
+async function send(op){
+  if(busy||done)return;
+  busy=true;buttons();el('error').textContent='';
+  try{
+    const msg={op,revision:state?.revision};
+    if(!key)throw Error('请使用终端打印的完整链接，保留 # 后的会话标识。');
+    if(op==='step'){
+      msg.repeat=Number(el('repeat').value);msg.action=state.names.map((name,i)=>{
+        const field=el('a'+i);
+        if(!field.value||!field.checkValidity())throw Error(name+' 超出可用范围');
+        return Number(field.value);
+      });
+    }
+    const res=await fetch('/control',{method:'POST',headers:{'X-Session':key,'Content-Type':'application/json'},body:JSON.stringify(msg)});
+    if(res.status===403)throw Error('会话已失效，请重新打开终端中的链接。');
+    const data=await res.json();
+    if(!res.ok)throw Error(data.error);
+    if(data.done){
+      done=true;el('status').textContent='采集结束 · 已提交 '+data.saved+' 条，请查看终端结果';
+    }else if(data.revision!==undefined){paint(data)}
+    else{setTimeout(()=>send('view'),100)}
+  }catch(err){el('error').textContent=err.message+'  若执行结果不确定，请先刷新。'}
+  finally{busy=false;buttons()}
+}
+for(const op of ['save','quit','restart','view'])el(op).onclick=()=>{
+  if(['quit','restart'].includes(op)&&!confirm('丢弃当前未提交的回合？'))return;
+  send(op);
+};
+el('stepBtn').onclick=()=>send('step');
+document.addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&!e.repeat&&e.target.tagName!=='BUTTON'&&!el('stepBtn').disabled){
+    e.preventDefault();send('step');
+  }
+});
+send('view');
+</script>
+</html>

@@ -1,0 +1,358 @@
+"""统一读取 ManiSkill HDF5 + JSON 和历史 StarVLA NPZ。只在回合开始时恢复场景。"""
+import json
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from . import maniskill as ms
+
+
+def _seed(episode):
+    reset = episode.get("reset_kwargs") or {}
+    seed = episode.get("episode_seed", reset.get("seed"))
+    given = reset.get("seed", seed)
+    if isinstance(given, list) and len(given) == 1:
+        given = given[0]
+    if isinstance(seed, list) and len(seed) == 1:
+        seed = seed[0]
+    if type(seed) is not int or seed < 0 or given != seed:
+        raise ValueError("轨迹的 episode_seed 与 reset_kwargs 不一致或无效")
+    return seed
+
+
+def _actions(raw, space, steps):
+    import gymnasium as gym
+
+    if hasattr(raw, "keys"):
+        if not isinstance(space, gym.spaces.Dict) or set(raw) != set(space.spaces):
+            raise ValueError("多臂动作键与环境不匹配")
+        raw = np.concatenate([np.asarray(raw[k]) for k in space.spaces], axis=1)
+    actions = np.asarray(raw, dtype=np.float32)
+    box = gym.spaces.flatten_space(space)
+    if (not steps or actions.shape != (steps, *box.shape) or not np.isfinite(actions).all()
+            or (actions < box.low).any() or (actions > box.high).any()):
+        raise ValueError(f"轨迹动作长度、维度、有限性或控制范围不符，期望 {steps} × {box.shape}")
+    return actions
+
+
+def _snapshot(group, index):
+    return {k: _snapshot(v, index) if hasattr(v, "keys") else v[index] for k, v in group.items()}
+
+
+def _check(actual, expected, label, tolerance):
+    if not np.isfinite(expected).all() or not np.isfinite(actual).all() or actual.shape != expected.shape:
+        raise ValueError(f"{label} 维度不符或存在非有限值")
+    delta = float(np.abs(actual - expected).max(initial=0))
+    if delta > tolerance:
+        raise ValueError(f"{label} 最大偏差 {delta:g} 超出 {tolerance:g}")
+    return delta
+
+
+@dataclass
+class Episode:
+    seed: int
+    actions: np.ndarray
+    options: dict | None = None
+    initial: np.ndarray | None = None
+    states: object = None
+    qpos: object = None
+
+    def reset(self, env):
+        import torch
+
+        env.reset(seed=self.seed, options=deepcopy(self.options))
+        if self.initial is not None:
+            current = env.get_state().cpu().numpy()
+            if not np.array_equal(self.initial, current):
+                env.set_state(torch.from_numpy(self.initial.copy()))
+                _check(env.get_state().cpu().numpy(), self.initial, "初始场景", 1e-5)
+        elif self.states is not None:
+            initial = _snapshot(self.states, 0)
+            # 仅当随机种子未恢复初态时调用 set_state_dict，保留正常重置的接触状态。
+            now = env.get_state_dict()
+            if any(not np.allclose(now[key][name].cpu().numpy().reshape(-1), value.reshape(-1),
+                                   atol=1e-6, rtol=0)
+                   for key in ("actors", "articulations") for name, value in initial.get(key, {}).items()):
+                env.set_state_dict(initial)
+                now = env.get_state_dict()
+                for key in ("actors", "articulations"):
+                    for name, value in initial.get(key, {}).items():
+                        _check(now[key][name].cpu().numpy().reshape(-1), value.reshape(-1), name, 1e-5)
+
+    def controller(self, horizon):
+        def play(obs):
+            steps = obs["step"] + np.arange(horizon)
+            return self.actions[np.minimum(steps, len(self.actions) - 1)]
+        return play
+
+    def check(self, env, frames, cfg):
+        """以实际执行值核验，不把录制的物体位置交给策略。"""
+        _check(np.stack([a for _, a in frames]), self.actions, "执行动作", 0)
+        joints = np.stack([obs["current_state"] for obs, _ in frames] + [ms.state(env)])[:, :cfg["qdim"]]
+        result = {}
+        if self.states is not None:
+            qpos = []
+            for agent in ms.agents(env):
+                robot = agent.robot
+                # ManiSkill 的 articulation 状态前 13 项是基座位姿和速度。
+                qpos.append(self.states["articulations"][robot.name][:, 13:13 + robot.get_qpos().shape[-1]])
+            self.qpos = np.concatenate(qpos, axis=1)
+            current = env.get_state_dict()
+            errors = []
+            for name, poses in self.states.get("actors", {}).items():
+                actual = current["actors"][name].cpu().numpy().reshape(-1)[:3]
+                errors.append(_check(actual, poses[-1, :3], f"{name} 末帧位置", 1e-3))
+            result["actor_max_error_m"] = max(errors, default=0.)
+        if self.qpos is not None:
+            result["joint_max_error"] = _check(joints, np.asarray(self.qpos), "关节位置", 1e-3)
+        return result
+
+
+class Trajectories:
+    """只读取清单和选中的回合。HDF5 输入不依赖本项目的 record.json。"""
+
+    def __init__(self, path, start=0, count=None):
+        path = Path(path)
+        if path.is_dir():
+            path = path / "trajectory.h5"
+        if path.suffix == ".json":
+            path = path.with_suffix(".h5")
+        self.path = path
+        self.native = path.suffix in (".h5", ".hdf5")
+        self.recorded = {}
+        source_ids = None
+        if self.native:
+            manifest = json.loads(path.with_suffix(".json").read_text())
+            self.env_info = manifest["env_info"]
+            self.source_type = manifest.get("source_type")
+            self.source_desc = manifest.get("source_desc")
+            rows = manifest["episodes"]
+            settings = path.parent / "record.json"
+            if path.name == "trajectory.h5" and settings.is_file():
+                record = json.loads(settings.read_text())
+                self.recorded = record["cfg"]
+                source_ids = record.get("source_ids")
+                if record.get("saved", len(rows)) != len(rows):
+                    raise ValueError("采集数量与原生清单不符")
+                if "counts" in record and int(np.sum(record["counts"])) != len(rows):
+                    raise ValueError("采集数量与轨迹清单不符")
+                if self.recorded["env_id"] != self.env_info["env_id"]:
+                    raise ValueError("record.json 与原生任务不一致")
+        elif path.suffix == ".npz":
+            with np.load(path, allow_pickle=False) as item:
+                self.recorded = json.loads(str(item["settings"]))
+                rows = [dict(episode_id=0, episode_seed=int(item["seed"]), elapsed_steps=len(item["actions"]))]
+                self.env_info = dict(env_id=self.recorded["env_id"])
+        else:
+            raise ValueError("回放需要 ManiSkill .h5 + .json、采集目录或历史 .npz")
+        if start < 0 or start >= len(rows) or (count is not None and (count < 1 or start + count > len(rows))):
+            raise ValueError(f"轨迹选择超出范围，共 {len(rows)} 条")
+        ids = [row["episode_id"] for row in rows]
+        if any(type(i) is not int or i < 0 for i in ids) or len(set(ids)) != len(ids):
+            raise ValueError("无效或重复的 episode_id")
+        if source_ids is None:
+            source_ids = ids
+        if (len(source_ids) != len(ids) or any(type(i) is not int or i < 0 for i in source_ids)
+                or len(set(source_ids)) != len(source_ids)):
+            raise ValueError("原始回合映射不完整或重复")
+        self.source_ids = dict(zip(ids, source_ids, strict=True))
+        self.rows = rows[start:] if count is None else rows[start:start + count]
+        for row in self.rows:
+            seed = row["episode_seed"] = _seed(row)
+            row["reset_kwargs"] = dict(row.get("reset_kwargs") or {}, seed=seed)
+
+    def settings(self):
+        """动作和物理参数跟随原始轨迹，渲染设备与插件由运行方指定。"""
+        cfg = dict(self.recorded)
+        for key in ("modules", "policy", "render_device", "checkpoint", "dataset", "replay",
+                    "teleop_port", "teleop_input", "attempts", "per_cell", "fixed_steps", "reset_options"):
+            cfg.pop(key, None)
+        if self.native and not self.recorded:
+            kwargs = dict(self.env_info.get("env_kwargs") or {})
+            sim = dict(kwargs.pop("sim_config", {}) or {})
+            sensors = dict(kwargs.pop("sensor_configs", {}) or {})
+            for name in ("sim_backend", "render_backend", "num_envs", "obs_mode", "render_mode",
+                         "reward_mode", "shader_dir", "viewer_camera_configs", "human_render_camera_configs"):
+                kwargs.pop(name, None)
+            robot = kwargs.pop("robot_uids", None)
+            control = self.rows[0].get("control_mode", kwargs.get("control_mode"))
+            native_control = kwargs.pop("control_mode", None)
+            if isinstance(control, dict):
+                control = native_control
+            cfg.update(robot=robot, control=control)
+            # 部分任务的默认频率不同，清单缺省时让任务自己选择，再从实际环境读取。
+            cfg["native_rates"] = []
+            for key, field in (("physics_hz", "sim_freq"), ("control_hz", "control_freq")):
+                if field in sim:
+                    cfg[key] = sim.pop(field)
+                else:
+                    cfg["native_rates"].append(key)
+            if sim:
+                kwargs["sim_config"] = sim
+            sensors.pop("width", None)
+            sensors.pop("height", None)
+            if sensors:
+                kwargs["sensor_configs"] = sensors
+            cfg["env_kwargs"] = kwargs
+            cfg["camera_hz"] = min(cfg.get("control_hz", 20), 20)
+        cfg.update(env_id=self.env_info["env_id"], seed=self.rows[0]["episode_seed"],
+                   episodes=len(self.rows), steps=max(row["elapsed_steps"] for row in self.rows),
+                   refresh=1, delay_ms=0, mode="step", stop_on_done=False, policy="replay")
+        return cfg
+
+    @contextmanager
+    def open(self):
+        if self.native:
+            import h5py
+            with h5py.File(self.path, "r") as data:
+                yield data
+        else:
+            with np.load(self.path, allow_pickle=False) as data:
+                yield data
+
+    def read(self, data, row, env, require_success=False):
+        steps, seed = row["elapsed_steps"], row["episode_seed"]
+        if not self.native:
+            return Episode(seed, _actions(data["actions"], env.single_action_space, steps), initial=data["initial"])
+        group = data[f"traj_{row['episode_id']}"]
+        if row["control_mode"] != env.agent.control_mode:
+            raise ValueError(f"示范控制器 {row['control_mode']} 与当前环境 {env.agent.control_mode} 不符")
+        if require_success and (row.get("success") is False or ("success" in group and not group["success"][-1])):
+            raise ValueError(f"轨迹 {row['episode_id']} 标记为失败，不能写入训练集")
+        actions = _actions(group["actions"], env.single_action_space, steps)
+        return Episode(seed, actions, row["reset_kwargs"].get("options"),
+                       states=group.get("env_states"), qpos=group.get("obs/agent/qpos"))
+
+
+def merge_native(paths, out):
+    """在官方合并器写入前校验接口；合并后用新编号索引每条原始记录。"""
+    from mani_skill.trajectory.merge_trajectory import merge_trajectories
+
+    from .recorder import output_directory
+
+    archives = [Trajectories(p) for p in paths]
+    inputs = [a.path for a in archives]
+    if len(inputs) < 2 or any(p.suffix != ".h5" for p in inputs):
+        raise ValueError("合并需要至少两组 .h5 + .json 文件")
+    if len({(p.stat().st_dev, p.stat().st_ino) for p in inputs}) != len(inputs):
+        raise ValueError("不能重复合并同一份轨迹")
+    first = archives[0]
+    control = first.rows[0]["control_mode"]
+    def action_layout(group, steps):
+        if hasattr(group, "keys"):
+            return {key: action_layout(value, steps) for key, value in group.items()}
+        if (len(group.shape) != 2 or not steps or group.shape[0] != steps or not group.shape[1]
+                or not np.isfinite(group[:]).all()):
+            raise ValueError("合并前检查到原始动作长度、维度或取值有误")
+        return group.shape[1]
+
+    layout = None
+    origins = []
+    for archive in archives:
+        if archive.env_info != first.env_info or any(row["control_mode"] != control for row in archive.rows):
+            raise ValueError("合并要求同一任务、场景配置、机器人、控制器和观测格式")
+        if archive.recorded and first.recorded:
+            ms.check_interface(first.recorded, archive.recorded)
+            if first.recorded.get("instruction") != archive.recorded.get("instruction"):
+                raise ValueError("任务指令不一致，不能合并")
+        with archive.open() as data:
+            for row in archive.rows:
+                idx = row["episode_id"]
+                if f"traj_{idx}/actions" not in data:
+                    raise ValueError(f"缺少轨迹 {archive.path} / traj_{idx} 的动作")
+                current = action_layout(data[f"traj_{idx}/actions"], row["elapsed_steps"])
+                if not current or (layout is not None and layout != current):
+                    raise ValueError("原始动作布局不一致，不能合并")
+                layout = current
+                origins.append(dict(episode_id=len(origins), path=str(archive.path), episode=idx,
+                                    source_type=archive.source_type, source_desc=archive.source_desc,
+                                    seed=row["episode_seed"], steps=row["elapsed_steps"]))
+    with output_directory(out) as work:
+        work.mkdir()
+        merge_trajectories(str(work / "trajectory.h5"), [str(p) for p in inputs])
+        # 上游默认沿用第一份归档的来源描述。不同采集方式合并时按回合保留来源。
+        manifest = work / "trajectory.json"
+        meta = json.loads(manifest.read_text())
+        if any(a.source_type != first.source_type for a in archives):
+            meta["source_type"] = "mixed"
+        meta["source_desc"] = "StarVLA 合并轨迹，逐回合来源见 sources.jsonl"
+        manifest.write_text(json.dumps(meta, indent=2, ensure_ascii=False))
+        merged = Trajectories(work)
+        with merged.open() as data, (work / "sources.jsonl").open("x") as log:
+            for row, origin in zip(merged.rows, origins, strict=True):
+                idx = origin["episode_id"]
+                if (row["episode_id"] != idx or row["episode_seed"] != origin["seed"]
+                        or row["elapsed_steps"] != origin["steps"] or f"traj_{idx}" not in data):
+                    raise ValueError("合并后编号、种子或长度不一致")
+                print(json.dumps(origin), file=log)
+        if first.recorded:
+            cfg = first.settings()
+            cfg.update(episodes=len(origins), steps=max(r["steps"] for r in origins))
+            (work / "record.json").write_text(json.dumps(dict(cfg=cfg, saved=len(origins)), indent=2))
+    return len(origins)
+
+
+def replay_official(source, cfg, make, out, *, target_control=None, rgb=False):
+    """调用上游 CPU 回放与控制器转换。原文件始终只读，回放结果写入新目录。"""
+    from contextlib import ExitStack
+
+    import gymnasium as gym
+    from mani_skill.trajectory import replay_trajectory as official
+
+    from .recorder import native_recorder
+
+    if not source.native:
+        raise ValueError("官方回放需要 HDF5，NPZ 请选择 StarVLA 回放")
+    args = official.Args(traj_path=str(source.path), sim_backend="physx_cpu", save_traj=True,
+                         obs_mode="rgb" if rgb else "none", max_retry=0, target_control_mode=target_control)
+    target = dict(cfg)
+    if target_control:
+        target["control"] = target_control
+    with ExitStack() as stack:
+        original = None
+        if target_control:
+            original = make(cfg)
+            stack.callback(original.close)
+        env = make(target, camera=rgb)
+        if isinstance(env.single_action_space, gym.spaces.Dict):
+            env.close()
+            raise ValueError("多臂 Dict 动作请使用 StarVLA 回放，官方 CPU 回放只接受扁平动作")
+        try:
+            ms.configure(env, target)
+            if source.recorded and "controller_classes" in source.recorded:
+                baseline = dict(cfg)
+                ms.configure(original if original is not None else env, baseline)
+                ms.check_interface(source.recorded, baseline)
+            recorded = native_recorder(env, out, "replay", "ManiSkill replay_cpu_sim")
+        except BaseException:
+            env.close()
+            raise
+        stack.callback(recorded.close)
+        data = stack.enter_context(source.open())
+        for row in source.rows:
+            source.read(data, row, original if original is not None else env, require_success=True)
+        result = official.replay_cpu_sim(args, recorded, original, None, deepcopy(source.rows), data)
+        if result.successful_replays != len(source.rows):
+            raise RuntimeError(f"官方重放只通过 {result.successful_replays}/{len(source.rows)}，未发布数据集")
+    replayed = Trajectories(out)
+    if len(replayed.rows) != len(source.rows):
+        raise RuntimeError("官方回放输出数量不符")
+    with source.open() as raw, replayed.open() as new:
+        for before, after in zip(source.rows, replayed.rows, strict=True):
+            if _seed(before) != _seed(after) or after.get("success") is not True:
+                raise ValueError("官方回放种子或成功判定不符")
+            a, b = raw[f"traj_{before['episode_id']}"], new[f"traj_{after['episode_id']}"]
+            if not target_control:
+                _check(b["actions"][:], a["actions"][:], "官方回放动作", 0)
+                for name, pose in a.get("env_states/actors", {}).items():
+                    _check(b["env_states/actors"][name][-1, :3], pose[-1, :3], name, 1e-3)
+                for name, state in a.get("env_states/articulations", {}).items():
+                    n = (state.shape[1] - 13) // 2
+                    _check(b["env_states/articulations"][name][:, 13:13 + n], state[:, 13:13 + n], name, 1e-3)
+    (out / "record.json").write_text(json.dumps(dict(cfg=target, source=str(source.path),
+                                                     source_ids=[source.source_ids[r["episode_id"]]
+                                                                 for r in source.rows]), indent=2))
+    return Trajectories(out), target

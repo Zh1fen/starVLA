@@ -1,0 +1,39 @@
+# Panda 小规模示范，全参数训练。训练、断点恢复和评测使用同一份预处理配置。
+seed: 17
+framework:
+  name: ACT
+  chunk_size: 24
+  image_keys: [front, wrist]
+  state_dim: 16
+  n_obs_steps: 1
+  pretrained_backbone_weights: ResNet18_Weights.IMAGENET1K_V1
+  imagenet_normalization: true
+  log_act_losses: true
+datasets:
+  vla_data:
+    per_device_batch_size: 16
+    validation_fraction: 0.125
+    alignment: latest
+    workers: 0
+trainer:
+  stateful: true
+  init_from_model: true
+  strategy: ddp
+  max_train_steps: 2000
+  eval_interval: 250
+  save_interval: 500
+  logging_frequency: 10
+  gradient_accumulation_steps: 1
+  gradient_clipping: 1.0
+  learning_rate:
+    base: 0.0001
+    action_model.model.backbone: 0.00001
+  optimizer:
+    name: adamw
+    betas: [0.9, 0.999]
+    weight_decay: 0.0001
+    eps: 1.0e-8
+    fused: true
+  lr_scheduler_type: cosine
+  num_warmup_steps: 60
+  scheduler_specific_kwargs: {}

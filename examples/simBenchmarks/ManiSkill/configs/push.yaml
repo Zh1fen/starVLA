@@ -1,0 +1,12 @@
+# 原生推块任务。使用 50 Hz 控制和显式的 140 步演示预算。
+env_id: PushCube-v1
+robot: panda
+control: pd_ee_delta_pose
+physics_hz: 500
+control_hz: 50
+camera_hz: 20
+mode: step
+policy: push
+instruction: Push the cube into the target circle.
+steps: 140
+stop_on_done: false

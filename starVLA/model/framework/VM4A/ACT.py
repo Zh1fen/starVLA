@@ -95,6 +95,11 @@ class ACT(baseframework):
             ),
         )
         self.action_model = ACTPolicy(act_config)
+        # 仅显式配置的训练配方使用。旧权重和外部处理器沿用原有行为。
+        self.image_net = framework_config.get("imagenet_normalization", False)
+        if self.image_net:
+            for key, values in (("mean", [.485, .456, .406]), ("std", [.229, .224, .225])):
+                self.register_buffer("rgb_"+key, torch.tensor(values).view(1, 3, 1, 1), persistent=False)
         # LeRobot 0.4 moved normalization to external processors.
         if hasattr(self.action_model, "normalize_inputs"):
             self._set_identity_normalizers()
@@ -168,6 +173,11 @@ class ACT(baseframework):
                 images.append(image_tensor)
             batch[_image_feature_name(image_key)] = torch.stack(images, dim=0)
 
+        if self.image_net:
+            for key in image_keys:
+                name = _image_feature_name(key)
+                batch[name] = (batch[name] - self.rgb_mean) / self.rgb_std
+
         states = []
         for example in examples:
             state = example.get("state", np.zeros(state_dim, dtype=np.float32))
@@ -209,7 +219,12 @@ class ACT(baseframework):
         batch = self._examples_to_act_batch(examples)
         output = self.action_model.forward(batch)
         loss = output[0] if isinstance(output, (tuple, list)) else output
-        return {"action_loss": loss}
+        result = {"action_loss": loss}
+        if self.config.framework.get("log_act_losses", False) and isinstance(output, (tuple, list)):
+            for key in ("l1_loss", "kld_loss"):
+                if key in output[1]:
+                    result[key] = loss.new_tensor(output[1][key])
+        return result
 
     @torch.inference_mode()
     def predict_action(self, examples: List[dict], **kwargs) -> dict:

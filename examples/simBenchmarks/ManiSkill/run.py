@@ -2,149 +2,255 @@
 import argparse
 import json
 from pathlib import Path
-from time import perf_counter, strftime
+from time import strftime
 from uuid import uuid4
 
-import numpy as np
 import yaml
 
-from starVLA.simulation.renderer import Camera
-from starVLA.simulation.runtime import Actions, Clock
+from starVLA.simulation import maniskill as ms
+from starVLA.simulation.collection import record_solutions, run_series
+from starVLA.simulation.evaluator import run_episode, select_checkpoint
+from starVLA.simulation.policy import controller_for, load_policy  # noqa: F401 兼容旧的评测导入路径
+from starVLA.simulation.recorder import convert_official
+from starVLA.simulation.trajectory import Trajectories, merge_native, replay_official
+
+from .configs import DEFAULT_CONFIG, config_path, resolve_config
 
 
-def run_episode(env, camera, cfg, policy, seed, warmup=False):
-    from .task import state
-    initial = camera.reset(env)
-    actions = Actions(policy, cfg)
-    if warmup:
-        obs = dict(initial, step=0, state=state(env))
-        try:
-            if cfg["mode"] == "step":
-                policy(obs)
-            else:
-                actions.executor.submit(policy, obs).result()
-        except BaseException:
-            actions.close()
-            raise
-        camera.reset(env)
-    frames, controls = [], []
-    clock = Clock(cfg, camera.capture)
-    env.tick, env.after_tick = clock.wait, clock.finish
-    try:
-        for k in range(cfg["steps"]):
-            clock.wait()
-            obs = dict(camera.receive(), step=k, state=state(env))
-            t = perf_counter()
-            action, source = actions.get(obs)
-            applied = perf_counter()
-            env._step_action(action)
-            end = perf_counter()
-            frames.append((obs, action))
-            controls.append(dict(step=k, frame_tick=obs["tick"], source=source,
-                                 observed=t, applied=applied, end=end))
-        elapsed = end - clock.start
-    finally:
-        env.tick = env.after_tick = None
-        actions.close()
-    camera.receive(True)
-    success = bool(env.evaluate()["success"].item())
-    sim_seconds = clock.ticks / clock.hz
-    stats = dict(seed=seed, success=success, sim_seconds=sim_seconds, wall_seconds=elapsed,
-                 rtf=sim_seconds/elapsed, physics_overruns=clock.overruns,
-                 frames=len(camera.events), dropped=camera.dropped,
-                 holds=sum(row["source"] < 0 for row in controls),
-                 control_overruns=sum(row["end"]-clock.start > (row["step"]+1)/cfg["control_hz"]
-                                      for row in controls) if clock.realtime else None)
-    trace = dict(start=clock.start, camera=camera.events, inference=actions.events, control=controls)
-    return stats, trace, frames
+def scan_assets(root):
+    """索引有独立碰撞文件的模型，不读取模型本身，不猜测物理参数。"""
+    if root is None:
+        return []
+    if not root.is_dir():
+        raise NotADirectoryError(root)
+    files = []
+    for visual in sorted(root.rglob("*.glb")):
+        if visual.parent.name != "visual":
+            continue
+        parent = visual.parent.parent
+        collision = parent/"collision"/visual.name
+        if collision.is_file():
+            files.append(dict(root=str(parent), visual="visual/"+visual.name, collision="collision/"+visual.name))
+    return files
 
 
-def video(path, frames, fps):
-    import imageio.v2 as iio
-    with iio.get_writer(str(path), fps=fps, codec="libx264", macro_block_size=1,
-                        ffmpeg_params=["-threads", "2"]) as writer:
-        for obs, _ in frames:
-            writer.append_data(np.concatenate(obs["image"], axis=1))
-
-
-def main():
-    from .task import make, Expert, JointExpert, TASK
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("panda.yaml"))
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=config_path, default=DEFAULT_CONFIG)
     parser.add_argument("--collect", type=Path, help="新建 LeRobot 数据集的根目录")
-    parser.add_argument("--control", choices=["pd_ee_delta_pose", "pd_joint_pos"])
+    parser.add_argument("--alignment", choices=["latest", "aligned"])
+    parser.add_argument("--record", action="store_true", help="仅录制原生轨迹；--collect 已包含此过程")
+    parser.add_argument("--replay", type=Path, help="原生 .h5 + .json、采集目录或历史 .npz")
+    parser.add_argument("--merge", type=Path, nargs="+", help="按给定顺序合并同一配置的原生轨迹到 --output")
+    parser.add_argument("--episode-index", type=int, default=0, help="从清单中第几条开始回放，从 0 计")
+    parser.add_argument("--replay-engine", choices=["starvla", "maniskill"], default="starvla")
+    parser.add_argument("--target-control", help="调用官方 CPU 回放工具转换控制模式")
+    parser.add_argument("--dataset-format", choices=["starvla", "maniskill"], default="starvla",
+                        help="LeRobot v3 扩展字段或官方 RGB + qpos 配方")
+    parser.add_argument("--instruction", help="采集指令，未指定时从任务配置读取")
+    parser.add_argument("--attempts", type=int, help="整回合专家最多尝试的种子数")
+    parser.add_argument("--per-cell", type=int, help="feedback 专家每个区域成功条数")
+    teleop = parser.add_mutually_exclusive_group()
+    teleop.add_argument("--teleop-port", type=int, help="无头网页遥操作，仅监听 127.0.0.1，0 为自动选择")
+    teleop.add_argument("--teleop-input", help="遥操作 JSON 动作流文件，- 表示标准输入")
+    parser.add_argument("--size", type=int, help="相机方形图像边长")
+    parser.add_argument("--camera-hz", type=int)
+    parser.add_argument("--control")
+    parser.add_argument("--env-id")
+    parser.add_argument("--robot", help="多机器人用逗号分隔，顺序与任务一致")
+    parser.add_argument("--policy", help="逐步策略或整回合专家，--list 列出注册项")
+    parser.add_argument("--list", action="store_true", help="列出当前注册表，不创建物理场景")
+    parser.add_argument("--inspect", action="store_true", help="创建环境并检查观测与动作格式")
+    parser.add_argument("--asset-root", type=Path, help="为注册表索引 visual、collision 文件夹下的同名 GLB")
+    parser.add_argument("--export-gallery", action="store_true", help="从当前注册表刷新展厅索引")
+    parser.add_argument("--module", action="append", dest="modules")
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--select-from", type=Path, help="只在验证场景上选择闭环成功率最高的检查点")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--clock-wait", choices=["sleep", "yield"],
+                        help="实时物理步等待方式，yield 会额外占用 CPU")
+    parser.add_argument("--rgb-readback", choices=["auto", "native", "host"],
+                        help="RGB 读回方式，auto 对支持的单环境用 Vulkan 主机读回")
     parser.add_argument("--mode", choices=["step", "realtime_sync", "realtime_async"])
     for name in ["episodes", "seed", "steps", "delay_ms", "refresh"]:
         parser.add_argument("--"+name.replace("_", "-"), dest=name, type=int)
     parser.add_argument("--video", action=argparse.BooleanOptionalAction)
-    args = parser.parse_args()
-    cfg = yaml.safe_load(args.config.read_text())
-    cfg.update({k:v for k,v in vars(args).items() if k in cfg and v is not None})
-    if cfg["control"] not in {"pd_joint_pos","pd_ee_delta_pose"}:
-        parser.error("未知 Panda 控制器")
-    if cfg["mode"] not in {"step","realtime_sync","realtime_async"}:
+    return parser
+
+
+def prepare(args, parser, raw):
+    """校验运行方式并确定任务、动作和时钟。回放只允许覆盖输出及渲染相关参数。"""
+    from .experts.official import needs_planner
+    from .tasks import TASK
+    option_names = ("env_id", "robot", "policy", "control", "mode", "alignment", "episodes", "seed",
+                    "steps", "delay_ms", "refresh", "video", "modules", "rgb_readback", "clock_wait",
+                    "instruction", "per_cell", "attempts", "teleop_input", "teleop_port", "size", "camera_hz")
+    overrides = {k: vars(args)[k] for k in option_names if vars(args)[k] is not None}
+    if args.robot and "," in args.robot:
+        overrides["robot"] = args.robot.split(",")
+    if args.collect is not None and (args.collect.exists() or args.collect.is_symlink()):
+        raise FileExistsError(args.collect)
+    if args.output and args.collect and args.output.resolve().is_relative_to(args.collect.resolve()):
+        parser.error("运行目录不能放在待创建的数据集目录内")
+    if sum(map(bool, (args.replay, args.checkpoint, args.select_from, args.inspect))) > 1:
+        parser.error("回放、模型评测、筛选和检查请分开执行")
+    if (args.record or args.collect) and (args.select_from or args.inspect):
+        parser.error("采集与权重筛选或环境检查不能同时执行")
+    if args.checkpoint and args.policy is not None:
+        parser.error("请用 --checkpoint 或 --policy 指定唯一的执行策略")
+    if args.replay and args.record:
+        parser.error("回放会自动保存必要的派生轨迹，无需 --record")
+    if args.episode_index < 0 or (args.attempts is not None and args.attempts < 1):
+        parser.error("起始回合下标不能为负，最大尝试次数必须为正")
+    if args.episode_index and not args.replay:
+        parser.error("--episode-index 需要 --replay")
+    if args.dataset_format == "maniskill" and not args.collect:
+        parser.error("官方格式转换需要 --collect 目录")
+    source = None
+    if args.replay:
+        if any(v is not None for v in (args.seed, args.steps, args.policy, args.control, args.refresh,
+                                       args.delay_ms, args.teleop_input, args.teleop_port,
+                                       args.per_cell, args.attempts)):
+            parser.error("回放的种子、步数、原控制器和动作由源文件决定。转换控制器使用 --target-control")
+        if args.mode not in (None, "step"):
+            parser.error("轨迹回放使用 step 模式")
+        source = Trajectories(args.replay, args.episode_index, args.episodes)
+        if not source.native and (args.target_control or args.replay_engine == "maniskill"
+                                  or args.dataset_format == "maniskill"):
+            parser.error("官方回放和转换需要原生 HDF5，NPZ 请使用默认回放")
+        base = source.settings()
+        for key in ("env_id", "robot", "control", "physics_hz", "control_hz"):
+            value = overrides.get(key, raw.get(key))
+            if value is not None and base.get(key) is not None and value != base[key]:
+                parser.error(f"回放参数 {key} 与原始轨迹冲突")
+        for key in ("size", "modules", "cameras", "instruction", "alignment", "render_device",
+                    "rgb_readback", "camera_hz", "video"):
+            if key in raw:
+                base[key] = raw[key]
+        overrides.pop("episodes", None)
+        cfg = resolve_config(base, overrides)
+    else:
+        cfg = resolve_config(raw, overrides)
+        cfg["fixed_steps"] = args.steps is not None
+    ms.registry(cfg.get("modules", ()))
+    if args.checkpoint:
+        cfg.update(policy="act_checkpoint", checkpoint=str(args.checkpoint))
+    solver = None if args.checkpoint else ms.solver(cfg["policy"])
+    if solver and not (args.record or args.collect or args.inspect):
+        parser.error("整回合示范需要 --record 或 --collect")
+    if (args.target_control or args.replay_engine == "maniskill") and not (source or solver):
+        parser.error("官方重放与控制器转换需要原生 HDF5 或整回合专家")
+    if cfg.get("per_cell") is not None and (args.episodes is not None or cfg["policy"] != "feedback"
+                                             or cfg["per_cell"] < 1):
+        parser.error("--per-cell 只用于 feedback，不能与 --episodes 同时指定")
+    port = cfg.get("teleop_port")
+    if port is not None and (not 0 <= port <= 65535 or cfg.get("teleop_input")):
+        parser.error("遥操作端口或输入方式无效")
+    if (port is not None or cfg.get("teleop_input")) and cfg["policy"] != "teleop":
+        parser.error("遥操作参数需要 --policy teleop")
+    if cfg.get("attempts") is not None and not solver:
+        parser.error("--attempts 只用于整回合专家")
+    if solver:
+        if args.mode not in (None, "step") or args.delay_ms:
+            parser.error("整回合专家直接推进环境，请使用 step 模式且不注入延迟")
+        cfg.update(mode="step", refresh=1, delay_ms=0)
+        if needs_planner(cfg):
+            if args.control is None and "control" not in raw:
+                cfg["control"] = "pd_joint_pos"
+            if cfg["policy"] == "teleop":
+                cfg.setdefault("env_kwargs", {}).setdefault("viewer_camera_configs", {"shader_pack": "minimal"})
+    if cfg["mode"] not in {"step", "realtime_sync", "realtime_async"}:
         parser.error("未知执行模式")
     if not (0 < cfg["refresh"] <= cfg["horizon"] and cfg["episodes"] > 0 and cfg["steps"] > 0
             and cfg["delay_ms"] >= 0 and cfg["physics_hz"] > 0 and cfg["control_hz"] > 0
-            and cfg["physics_hz"] % cfg["control_hz"] == 0
+            and (cfg.get("native_rates") or cfg["physics_hz"] % cfg["control_hz"] == 0) and cfg["size"] > 0
             and 0 < cfg["camera_hz"] <= cfg["control_hz"]):
-        parser.error("频率、步数、延迟或动作块配置无效")
-    if args.collect and (args.checkpoint or args.collect.exists()):
-        parser.error("专家采集需要全新的数据集目录，不能同时指定权重")
+        parser.error("频率、分辨率、步数、延迟或动作块配置无效")
+    if args.dataset_format == "maniskill" and (cfg["alignment"] != "latest" or args.camera_hz):
+        parser.error("官方格式每个控制步一帧，只支持 latest。独立拍摄时钟请选择 StarVLA 格式")
+    if not cfg.get("instruction") and cfg["env_id"] == ms.PICK:
+        cfg["instruction"] = TASK
+    if not cfg.get("instruction") and cfg["policy"] == "push":
+        cfg["instruction"] = "Push the cube into the target circle."
+    if (args.collect or args.record) and cfg["policy"] in ("hold", "random"):
+        parser.error("预览策略不能采集示范，请指定专家")
+    if args.collect and not cfg.get("instruction"):
+        parser.error("采集需要在 YAML 设置 instruction 或指定 --instruction")
+    return cfg, source, solver
+
+
+def main(argv=None):
+    from .experts.official import needs_planner, run_planner
+    from .tasks import make
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.merge:
+        if not args.output or len(args.merge) < 2 or any(
+                value != parser.get_default(key) for key, value in vars(args).items() if key not in {"merge", "output"}):
+            parser.error("合并请单独使用 --merge 目录1 目录2 ... --output 新目录")
+        count = merge_native(args.merge, args.output)
+        print(f"已合并 {count} 条原生示范到 {args.output}")
+        return
+    raw = {} if args.config.resolve() == DEFAULT_CONFIG.resolve() else yaml.safe_load(args.config.read_text())
+    if args.list and args.policy == "motionplanning":
+        return run_planner()
+    if args.list or args.export_gallery:
+        modules = args.modules or raw.get("modules", [])
+        index = dict(ms.catalog(modules), modules=modules, meshes=scan_assets(args.asset_root))
+        if args.export_gallery:
+            path = Path(__file__).with_name("gallery")/"registry.js"
+            path.write_text("const registry = "+json.dumps(index, indent=2)+";\n")
+            print(path)
+        else:
+            print(json.dumps(index, indent=2))
+        return
+    cfg, source, solver = prepare(args, parser, raw)
+    if args.inspect:
+        env = make(cfg)
+        try:
+            ms.configure(env, cfg)
+            ms.action_layout(env, cfg)
+            print(json.dumps(cfg, indent=2, ensure_ascii=False))
+        finally:
+            env.close()
+        return
     run_id = strftime("maniskill_%Y%m%d_%H%M%S_") + uuid4().hex[:6]
     out = args.output or Path("playground/Checkpoints/experiments") / run_id
     out.mkdir(parents=True, exist_ok=False)
     print("输出", out, flush=True)
-    (out/"config.json").write_text(json.dumps(dict(cfg, checkpoint=args.checkpoint,
-                                                  dataset=args.collect), default=str, indent=2))
-    policy = dataset = env = camera = None
-    results = []
-    try:
-        if args.checkpoint:
-            from .train import load_policy
-            policy = load_policy(args.checkpoint, cfg)
-        if args.collect:
-            from starVLA.simulation.recorder import create_dataset, save_episode
-            dataset = create_dataset(args.collect, cfg)
-        camera = Camera(make, cfg)
-        env = make(cfg)
-        for i in range(cfg["episodes"]):
-            seed = cfg["seed"] + i
-            env.reset(seed=seed)
-            controller = policy
-            episode_cfg = cfg.copy()
-            if controller is None:
-                if cfg["control"] == "pd_joint_pos":
-                    controller = JointExpert(env, cfg["horizon"])
-                    if args.steps is None:
-                        episode_cfg["steps"] = max(cfg["steps"], len(controller.plan)+10)
-                else:
-                    controller = Expert(env, cfg["horizon"])
-            stats, trace, frames = run_episode(env, camera, episode_cfg, controller, seed,
-                                               warmup=policy is not None)
-            if dataset is not None and stats["success"]:
-                stats["episode_index"] = dataset.num_episodes
-                save_episode(dataset, frames, TASK, trace)
-            stem = out/f"episode_{i:04d}"
-            stem.with_suffix(".json").write_text(json.dumps(dict(stats=stats, **trace)))
-            if cfg["video"]:
-                video(stem.with_suffix(".mp4"), frames, cfg["control_hz"])
-            results.append(stats)
-            summary = dict(successes=sum(x["success"] for x in results), completed=len(results),
-                           requested=cfg["episodes"], episodes=results)
-            (out/"results.json").write_text(json.dumps(summary, indent=2))
-            print(json.dumps(stats), flush=True)
-    finally:
-        try:
-            if camera:
-                camera.close()
-        finally:
-            if env is not None:
-                env.close()
-            if dataset is not None:
-                dataset.finalize()
+    (out/"config.json").write_text(json.dumps(cfg, indent=2))
+    if args.select_from:
+        return select_checkpoint(args.select_from, out, cfg, make)
+    convert = args.dataset_format == "maniskill"
+    if solver:
+        if needs_planner(cfg):
+            saved = run_planner(out)
+        else:
+            saved = record_solutions(cfg, make, out)
+        if not saved:
+            print("未提交成功示范，未创建数据集")
+            return
+    elif not source and convert:
+        run_series(cfg, make, out, run_episode, record=True, checkpoint=args.checkpoint)
+    if not source and (solver or convert):
+        if not args.collect and not args.target_control and args.replay_engine == "starvla":
+            return
+        source = Trajectories(out)
+        cfg = resolve_config(source.settings(), dict(modules=cfg.get("modules", []),
+                                                     render_device=cfg["render_device"], video=cfg["video"]))
+    if args.replay_engine == "maniskill" or args.target_control or convert:
+        source, cfg = replay_official(source, cfg, make, out / "replayed",
+                                      target_control=args.target_control, rgb=convert)
+        if convert:
+            convert_official(args.collect, cfg, source)
+            print("已导出官方格式", args.collect, flush=True)
+            return
+        if not args.collect and not cfg["video"]:
+            print("已通过官方回放", source.path, flush=True)
+            return
+    return run_series(cfg, make, out, run_episode, source=source, dataset=args.collect,
+                      record=args.record, checkpoint=args.checkpoint)
 
 
 if __name__ == "__main__":

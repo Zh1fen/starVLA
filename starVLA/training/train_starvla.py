@@ -94,7 +94,8 @@ def build_accelerator(cfg):
     if acc.distributed_type.value not in ({"FSDP"} if fsdp else {"NO", "MULTI_GPU", "MULTI_CPU"}):
         raise ValueError(f"启动环境和 trainer.strategy 不一致：{acc.distributed_type} / {strategy}")
     if acc.device.type == "cuda" and "STARVLA_CUDA_MEMORY_FRACTION" in os.environ:
-        torch.cuda.set_per_process_memory_fraction(float(os.environ["STARVLA_CUDA_MEMORY_FRACTION"]), acc.device)
+        # 单卡 Accelerate 可能返回没有索引的 cuda 设备，None 使用当前可见卡。
+        torch.cuda.set_per_process_memory_fraction(float(os.environ["STARVLA_CUDA_MEMORY_FRACTION"]), acc.device.index)
     return acc
 
 

@@ -94,7 +94,9 @@ class TrainingState:
             self.model_path = self.directory / manifest["model"]
             self.step = manifest["step"]
             self.offset = manifest["consumed_batches"]
-        if not self.model_path or not Path(self.model_path).is_file():
+        # 新训练可显式使用框架已初始化的参数（例如带预训练视觉骨干的 ACT）。
+        self.from_model = not self.model_path and not self.resume_dir and cfg.trainer.get("init_from_model", False)
+        if not self.from_model and (not self.model_path or not Path(self.model_path).is_file()):
             raise FileNotFoundError(self.model_path or "pretrained_checkpoint")
         if self.offset != self.step * self.acc.gradient_accumulation_steps:
             raise ValueError("数据游标与梯度累积步数不符")
@@ -135,7 +137,7 @@ class TrainingState:
         return iterator
 
     def load(self, model):
-        if not self.native and self.rank == 0:
+        if not self.from_model and not self.native and self.rank == 0:
             model.load_state_dict(read_weights(self.model_path), strict=True)
 
     def restore(self, optimizer, scheduler):

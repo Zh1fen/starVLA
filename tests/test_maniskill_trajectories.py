@@ -1,0 +1,381 @@
+"""跨格式轨迹契约与官方接入。小型伪数据测试无需图形环境，物理测试单独开启。"""
+import json
+import os
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from examples.simBenchmarks.ManiSkill import run
+from starVLA.simulation import maniskill as ms
+from starVLA.simulation.recorder import output_dataset
+from starVLA.simulation.trajectory import Episode, Trajectories
+
+gym = pytest.importorskip("gymnasium")
+h5py = pytest.importorskip("h5py")
+pytest.importorskip("mani_skill")
+
+
+def sample(folder, actions=None):
+    path = folder / "trajectory.h5"
+    env = dict(env_id="PickCube-v1", env_kwargs=dict(obs_mode="none", shader_dir="default", sim_backend="auto",
+               render_backend="sapien_cuda:7", control_mode="pd_joint_pos", robot_uids="panda"))
+    episodes = []
+    with h5py.File(path, "w") as data:
+        for i in (0, 2):
+            row = dict(episode_seed=i + 70, episode_id=i, control_mode="pd_joint_pos", elapsed_steps=3,
+                       reset_kwargs=dict(options=dict(reconfigure=True), seed=[i + 70]), success=True)
+            episodes.append(row)
+            data[f"traj_{i}/actions"] = np.zeros((3, 2), np.float32) if actions is None else actions
+    path.with_suffix(".json").write_text(json.dumps(dict(env_info=env, episodes=episodes)))
+    return path
+
+
+def env_stub():
+    return SimpleNamespace(agent=SimpleNamespace(control_mode="pd_joint_pos"),
+                           single_action_space=gym.spaces.Box(-1., 1., (2,)))
+
+
+def test_read_standard_manifest_without_sidecar(tmp_path):
+    path = sample(tmp_path)
+    before = path.with_suffix(".json").read_bytes()
+    for source in (path, path.with_suffix(".json"), tmp_path):
+        archive = Trajectories(source, start=1, count=1)
+        cfg = archive.settings()
+        assert cfg["env_id"] == "PickCube-v1" and cfg["robot"] == "panda"
+        assert cfg["seed"] == 72 and cfg["control"] == "pd_joint_pos"
+        assert cfg["env_kwargs"] == {} and "render_device" not in cfg and cfg["episodes"] == 1
+        with archive.open() as raw:
+            ep = archive.read(raw, archive.rows[0], env_stub())
+            assert ep.options == {"reconfigure": True} and ep.seed == 72
+            assert ep.actions.shape == (3, 2)
+            assert ep.controller(4)({"step": 2}).shape == (4, 2)
+    assert path.with_suffix(".json").read_bytes() == before
+
+
+@pytest.mark.parametrize("start,count", [(-1, 1), (1, 2), (0, 0), (2, None)])
+def test_invalid_slice_is_not_silently_shortened(tmp_path, start, count):
+    with pytest.raises(ValueError, match="超出范围"):
+        Trajectories(sample(tmp_path), start, count)
+
+
+@pytest.mark.parametrize("actions", [np.ones((3, 3)), np.zeros((2, 2)), np.full((3, 2), np.nan),
+                                     np.full((3, 2), 2.)])
+def test_bad_action_cannot_be_silently_clipped(tmp_path, actions):
+    archive = Trajectories(sample(tmp_path, actions))
+    with archive.open() as raw, pytest.raises(ValueError, match="动作"):
+        archive.read(raw, archive.rows[0], env_stub())
+
+
+def test_manifest_failure_and_controller_conflicts(tmp_path):
+    path = sample(tmp_path)
+    archive = Trajectories(path)
+    with archive.open() as raw:
+        with pytest.raises(ValueError, match="标记为失败"):
+            archive.read(raw, dict(archive.rows[0], success=False), env_stub(), require_success=True)
+        with pytest.raises(ValueError, match="控制器"):
+            archive.read(raw, dict(archive.rows[0], control_mode="pd_ee_delta_pose"), env_stub())
+    meta = json.loads(path.with_suffix(".json").read_text())
+    meta["episodes"][0]["reset_kwargs"]["seed"] = 7
+    path.with_suffix(".json").write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="episode_seed"):
+        Trajectories(path)
+
+
+def test_dictionary_actions_follow_gym_order(tmp_path):
+    path = sample(tmp_path)
+    env = env_stub()
+    env.single_action_space = gym.spaces.Dict({"arm_b": gym.spaces.Box(-1., 1., (2,)),
+                                               "arm_a": gym.spaces.Box(-1., 1., (1,))})
+    with h5py.File(path, "a") as data:
+        del data["traj_0/actions"]
+        data["traj_0/actions/arm_b"] = np.zeros((3, 2))
+        data["traj_0/actions/arm_a"] = np.ones((3, 1))
+    archive = Trajectories(path)
+    with archive.open() as raw:
+        actual = archive.read(raw, archive.rows[0], env).actions
+        np.testing.assert_array_equal(actual, np.tile([1., 0., 0.], (3, 1)))
+
+
+def test_npz_keeps_initial_and_does_not_load_modules(tmp_path):
+    path = tmp_path / "episode_0000.npz"
+    cfg = dict(env_id="Test-v1", modules=["untrusted"], policy="untrusted:factory")
+    np.savez(path, initial=np.ones((1, 3)), actions=np.zeros((2, 2)), seed=7, settings=json.dumps(cfg))
+    archive = Trajectories(path)
+    assert archive.settings()["policy"] == "replay" and "modules" not in archive.settings()
+    with archive.open() as data:
+        ep = archive.read(data, archive.rows[0], env_stub())
+        np.testing.assert_array_equal(ep.initial, np.ones((1, 3)))
+
+
+def test_incomplete_dataset_is_never_published(tmp_path):
+    dest = tmp_path / "data"
+    with pytest.raises(RuntimeError, match="interrupted"):
+        with output_dataset(dest) as staging:
+            staging.mkdir()
+            raise RuntimeError("interrupted")
+    assert not dest.exists() and not list(tmp_path.iterdir())
+    dest.mkdir()
+    with pytest.raises(FileExistsError), output_dataset(dest):
+        pytest.fail("不允许覆盖")
+
+
+def test_solver_and_controller_names_are_distinct(monkeypatch):
+    monkeypatch.setattr(ms, "_SOLVERS", {})
+    monkeypatch.setattr(ms, "_POLICIES", {})
+
+    @ms.register_solver("new_demo")
+    def builder(env, cfg):
+        return (env, cfg)
+
+    assert ms.solver("new_demo") is builder
+    with pytest.raises(ValueError, match="已注册"):
+        ms.register_policy("new_demo")(builder)
+    with pytest.raises(ValueError, match="保留"):
+        ms.register_solver("replay")
+
+
+def test_teleop_stream_validates_before_step(tmp_path):
+    from examples.simBenchmarks.ManiSkill.experts.teleop import Teleoperation
+
+    env = env_stub()
+    actions = []
+
+    def step(action):
+        actions.append(action)
+        return (None, None, None, None, {"success": np.array(True)})
+
+    rec = SimpleNamespace(reset=lambda **kw: None, step=step, unwrapped=env)
+    file = tmp_path / "input.jsonl"
+    file.write_text("[0, 0.5]\nrestart\n[0.4, 0.2]\n\n[2, 7]\n")
+    demo = Teleoperation(env, dict(steps=2, teleop_input=str(file)))
+    try:
+        assert demo(rec, 1)["restart"]
+        assert demo(rec, 1)["ok"]
+        with pytest.raises(ValueError, match="动作"):
+            demo(rec, 2)
+        assert len(actions) == 2
+    finally:
+        demo.close()
+
+
+def test_replay_checks_reference_before_writing():
+    env = env_stub()
+    env.agent.robot = SimpleNamespace(get_qpos=lambda: SimpleNamespace(shape=(1, 2)))
+    states = np.zeros((3, 2), np.float32)
+    actions = np.zeros((2, 2), np.float32)
+    ep = Episode(10, actions, qpos=states.copy())
+    frames = [(dict(current_state=x), a) for x, a in zip(states[:2], actions, strict=True)]
+    from unittest.mock import patch
+    with patch.object(ms, "state", return_value=states[-1]):
+        assert ep.check(env, frames, {"qdim": 2})["joint_max_error"] == 0
+        ep.qpos[1, 0] = .1
+        with pytest.raises(ValueError, match="关节位置"):
+            ep.check(env, frames, {"qdim": 2})
+
+
+@pytest.mark.parametrize("args", [
+    ["--collect", "dummy", "--policy", "random"],
+    ["--checkpoint", "weights.pt", "--policy", "pick", "--record"],
+    ["--policy", "feedback", "--record", "--per-cell", "2", "--episodes", "2"],
+    ["--policy", "teleop", "--record", "--teleop-port", "0", "--teleop-input", "-"],
+    ["--replay", "missing.h5", "--record"], ["--replay-engine", "maniskill"],
+    ["--target-control", "pd_joint_pos"], ["--dataset-format", "maniskill"],
+])
+def test_invalid_requests_do_not_create_output(tmp_path, args):
+    out = tmp_path / "run"
+    with pytest.raises(SystemExit):
+        run.main(["--output", str(out), *args])
+    assert not out.exists()
+
+
+@pytest.mark.skipif(os.getenv("STARVLA_TEST_PHYSICS") != "1", reason="需要仿真机和 Vulkan")
+def test_standard_pickcube_no_sidecar_roundtrip(tmp_path):
+    """录制短动作检查非托盘任务。回放失败示范可用来诊断，不得进入训练集。"""
+    from mani_skill.utils.wrappers.record import RecordEpisode
+
+    from examples.simBenchmarks.ManiSkill import tasks
+
+    cfg = run.resolve_config({"env_id": "PickCube-v1", "control": "pd_joint_pos"}, {})
+    env = tasks.make(cfg)
+    ms.configure(env, cfg)
+    source = tmp_path / "origin"
+    rec = RecordEpisode(env, output_dir=source, save_on_reset=False, trajectory_name="trajectory",
+                        save_video=False, record_reward=False)
+    try:
+        rec.reset(seed=25)
+        for _ in range(3):
+            rec.step(ms.action_layout(env, cfg)["neutral"])
+        rec.flush_trajectory()
+    finally:
+        rec.close()
+    archive = Trajectories(source)
+    assert not (source / "record.json").exists()
+    run.main(["--replay", str(source), "--no-video", "--output", str(tmp_path / "test")])
+    result = json.loads((tmp_path / "test/results.json").read_text())
+    assert result["completed"] == 1 and result["episodes"][0]["joint_max_error"] == 0.
+    with archive.open() as data, pytest.raises(ValueError, match="标记为失败"):
+        archive.read(data, archive.rows[0], env_stub(), require_success=True)
+
+
+def test_replay_preserves_ids_drops_runtime_inputs(tmp_path):
+    path = sample(tmp_path)
+    cfg = dict(env_id="PickCube-v1", policy="teleop", teleop_port=18766, teleop_input="old.jsonl",
+               attempts=20, per_cell=1, modules=["custom_task"], render_device="cuda:6", fixed_steps=True)
+    sidecar = tmp_path / "record.json"
+    sidecar.write_text(json.dumps(dict(cfg=cfg, source_ids=[18, 27])))
+    source = Trajectories(path, start=1)
+    assert source.source_ids[2] == 27
+    assert source.settings()["policy"] == "replay"
+    assert not (set(source.settings()) & (set(cfg) - {"env_id", "policy"}))
+    for bad in ([18], [27, 27], [7, -1]):
+        sidecar.write_text(json.dumps(dict(cfg=cfg, source_ids=bad)))
+        with pytest.raises(ValueError, match="回合映射"):
+            Trajectories(path)
+
+
+def test_native_defaults_and_reset_seed_fallback(tmp_path):
+    path = sample(tmp_path)
+    manifest = json.loads(path.with_suffix(".json").read_text())
+    manifest["episodes"][0].pop("episode_seed")
+    manifest["env_info"]["env_kwargs"]["sim_config"] = dict(control_freq=30)
+    path.with_suffix(".json").write_text(json.dumps(manifest))
+    cfg = Trajectories(path).settings()
+    assert cfg["seed"] == 70 and cfg["control_hz"] == 30
+    assert cfg["native_rates"] == ["physics_hz"]
+    assert "physics_hz" not in cfg
+
+
+def test_multiarm_flatten_follows_environment_order():
+    from collections import OrderedDict
+
+    from starVLA.simulation.trajectory import _actions
+
+    space = gym.spaces.Dict(OrderedDict([("right", gym.spaces.Box(-1, 1, shape=(1,))),
+                                         ("left", gym.spaces.Box(-1, 1, shape=(2,)))]))
+    raw = dict(left=[[0, 1], [1, 0]], right=[[-1], [0]])
+    np.testing.assert_array_equal(_actions(raw, space, 2), [[-1, 0, 1], [0, 1, 0]])
+    with pytest.raises(ValueError, match="多臂"):
+        _actions(dict(left=raw["left"]), space, 2)
+
+
+def test_web_rejects_stale_frame_and_early_save():
+    from examples.simBenchmarks.ManiSkill.experts.teleop import _Web
+
+    web = _Web.__new__(_Web)
+    web.revision, web.steps, web.saved = 3, 1, 0
+    web.cfg = dict(episodes=1, steps=2)
+    web.success = False
+    with pytest.raises(ValueError, match="画面"):
+        web.command(dict(op="step", revision=2))
+    with pytest.raises(ValueError, match="步数"):
+        web.command(dict(op="step", revision=3, repeat=2))
+    with pytest.raises(ValueError, match="尚未成功"):
+        web.command(dict(op="save", revision=3))
+    assert web.saved == 0 and web.steps == 1
+    web.success = True
+    assert web.command(dict(op="save", revision=3)) == dict(done=True, saved=1)
+    assert web.result["ok"]
+
+
+@pytest.mark.skipif(os.getenv("STARVLA_TEST_PLANNER") != "1", reason="需要独立 MPLib 环境和 Vulkan")
+def test_official_motionplan_replay_and_dataset(tmp_path):
+    """真实调用 MP_SOLUTIONS、replay_cpu_sim 和 convert_to_lerobot。"""
+    out, ds = tmp_path / "motion", tmp_path / "dataset"
+    run.main(["--policy", "motionplanning", "--env-id", "PickCube-v1", "--episodes", "2",
+              "--instruction", "Pick up the cube.", "--seed", "5", "--size", "96",
+              "--dataset-format", "maniskill", "--collect", str(ds), "--output", str(out), "--no-video"])
+    raw, replay = Trajectories(out), Trajectories(out / "replayed")
+    info = json.loads((ds / "meta/info.json").read_text())
+    actual = [json.loads(line) for line in (ds / "meta/replay.jsonl").read_text().splitlines()]
+    assert len(raw.rows) == len(replay.rows) == info["total_episodes"] == len(actual) == 2
+    assert info["total_frames"] == sum(row["elapsed_steps"] for row in raw.rows)
+    assert [r["seed"] for r in actual] == [r["episode_seed"] for r in raw.rows]
+    assert [r["source_episode"] for r in actual] == [0, 1]
+    with raw.open() as inputs, replay.open() as outputs:
+        for i in (0, 1):
+            g = outputs[f"traj_{i}"]
+            np.testing.assert_array_equal(g["actions"][:], inputs[f"traj_{i}/actions"][:])
+            assert g["success"][-1]
+            assert len(g["obs/agent/qpos"]) == len(g["actions"]) + 1
+
+
+@pytest.mark.skipif(os.getenv("STARVLA_TEST_PHYSICS") != "1", reason="需要仿真机和 Vulkan")
+def test_dual_arm_actions_roundtrip(tmp_path):
+    """两个手臂同型号，在第一条机械臂施加动作，检查动作排序和完整的两臂参考状态。"""
+    from examples.simBenchmarks.ManiSkill import tasks
+    from starVLA.simulation.recorder import native_recorder
+
+    cfg = run.resolve_config(dict(env_id="TwoRobotStackCube-v1", size=96), {})
+    env = tasks.make(cfg)
+    ms.configure(env, cfg)
+    source = tmp_path / "dual"
+    rec = native_recorder(env, source)
+    actions = []
+    try:
+        rec.reset(seed=107)
+        for k in range(6):
+            action = ms.action_layout(env, cfg)["neutral"].copy()
+            action[0] += .04 if k < 3 else -.04
+            actions.append(action)
+            rec.step(gym.spaces.unflatten(env.single_action_space, action))
+        rec.flush_trajectory()
+    finally:
+        rec.close()
+    archive = Trajectories(source)
+    with archive.open() as data:
+        np.testing.assert_array_equal(data["traj_0/actions"][:], actions)
+    out = tmp_path / "replay"
+    run.main(["--replay", str(source), "--no-video", "--size", "96", "--output", str(out)])
+    stats = json.loads((out / "results.json").read_text())["episodes"][0]
+    assert stats["steps"] == 6 and stats["joint_max_error"] < 1e-5 and stats["actor_max_error_m"] < 1e-5
+
+
+def test_merge_native_reindexes_and_preserves_sources(tmp_path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    source = sample(first)
+    other = sample(second, actions=np.ones((3, 2), np.float32))
+    before = other.with_suffix(".json").read_bytes()
+    out = tmp_path / "merged"
+    run.main(["--merge", str(first), str(other), "--output", str(out)])
+    assert other.with_suffix(".json").read_bytes() == before
+    joined = Trajectories(out)
+    origins = [json.loads(line) for line in (out / "sources.jsonl").read_text().splitlines()]
+    assert [row["episode_id"] for row in joined.rows] == [0, 1, 2, 3]
+    assert [row["episode"] for row in origins] == [0, 2, 0, 2]
+    assert [row["path"] for row in origins] == [str(source)] * 2 + [str(other)] * 2
+    with joined.open() as data:
+        np.testing.assert_array_equal(data["traj_1/actions"][:], 0)
+        np.testing.assert_array_equal(data["traj_2/actions"][:], 1)
+
+
+def test_merge_rejects_duplicates_and_conflicting_configuration(tmp_path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    a, b = sample(first), sample(second)
+    out = tmp_path / "merged"
+    with pytest.raises(ValueError, match="重复合并"):
+        run.merge_native([a, first], out)
+    with h5py.File(b, "a") as data:
+        data["traj_2/actions"][0, 0] = np.nan
+    with pytest.raises(ValueError, match="取值"):
+        run.merge_native([a, b], out)
+    manifest = json.loads(b.with_suffix(".json").read_text())
+    manifest["episodes"][1]["control_mode"] = "pd_ee_delta_pose"
+    b.with_suffix(".json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="控制器"):
+        run.merge_native([a, b], out)
+    with pytest.raises(SystemExit):
+        run.main(["--merge", str(first), str(second), "--output", str(out), "--record"])
+    assert not out.exists()
+
+
+def test_checkpoint_recording_overrides_yaml_expert(tmp_path):
+    parser = run.build_parser()
+    args = parser.parse_args(["--checkpoint", "weights.pt", "--collect", str(tmp_path / "data")])
+    cfg, source, solver = run.prepare(args, parser, {"policy": "feedback"})
+    assert cfg["policy"] == "act_checkpoint" and cfg["checkpoint"] == "weights.pt"
+    assert solver is None and source is None
