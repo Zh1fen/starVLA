@@ -92,7 +92,7 @@ E=examples/simBenchmarks/ManiSkill
 "$PY" -m "$M.run" --config scene.yaml
 ```
 
-`--inspect` 在仿真机创建环境，输出机器人标识、控制器、相机、动作及状态字段。多臂可指定 `--robot panda_wristcam,panda_wristcam`。部分环境固定机器人，优先沿用默认组合。针对桌面控制的运行器使用单个 CPU PhysX 环境和独立的 Vulkan 渲染进程，原生任务默认物理 100 Hz、控制 20 Hz、相机 20 Hz。步数默认使用注册表中的上限，允许用 `steps` 覆盖，默认遇到原生成功或失败时结束。脚本示范的时间预算由 YAML 单独指定，不能当作官方评测成绩。没有成功判定的环境只用于预览。
+`--inspect` 在仿真机创建环境，输出机器人标识、控制器、相机、动作及状态字段。多臂可指定 `--robot panda_wristcam,panda_wristcam`。部分环境固定机器人，优先沿用默认组合。针对桌面控制的运行器使用单个 CPU PhysX 环境和独立的 Vulkan 渲染进程，原生任务默认物理 100 Hz、控制 20 Hz、相机 20 Hz。默认步数取自注册表。`steps` 是运行预算，原生时限由环境独立判定。默认 `stop_on_done: true` 会在任务终止、达到原生时限或耗尽预算时停止。增大 `steps` 不会延长原生时限。脚本示范的时间预算由 YAML 单独指定，不能当作官方评测成绩。没有成功判定的环境只用于预览。
 
 | 希望修改的内容 | 做法 |
 | --- | --- |
@@ -102,7 +102,7 @@ E=examples/simBenchmarks/ManiSkill
 | 新策略 | `policy: my_package.policy:make_policy`。工厂接收 `(env, cfg)`，返回可调用对象。输入包含 `image`、`state`、`step` 与时间戳，输出形状为 `[horizon, len(cfg["action_names"])]`。实时推理线程不得直接读写物理环境 |
 | 新任务、场景或机器人 | 在自己的 Python 模块中使用 ManiSkill 的 `register_env`、`register_scene_builder`、`register_agent`，再用 `modules: [my_package.tasks]` 或 `--module my_package.tasks` 在两个进程导入。新机器人通过下文的桌面适配接口声明初始姿态和专家。其他任务沿用各自的本体约束 |
 
-运行器使用 `env.step` 推进原生任务，保留原有物理钩子，只有本类或实例显式声明 `starvla_fixed_horizon = True` 的单臂任务且配置 `stop_on_done: false` 时才用固定步数路径，逐步执行物理钩子、递增环境计数，只在末步计算成功。Panda 托盘默认使用此路径。自定义桌面通过 YAML 开启。实时适配要求存在本体状态、可恢复的场景快照、连续 Box 或多臂 Dict 动作及 RGB 相机。自定义任务若有未被物理快照记录的外观或内部状态，需自行同步并验证回放。需要原生向量环境、自定义观测模式或其他仿真后端时，使用以下 Python 接口，返回 Gym 包装器。这个入口不包含 StarVLA 的实时时钟。
+运行器使用 `env.step` 推进原生任务，保留原有物理钩子，只有本类或实例显式声明 `starvla_fixed_horizon = True` 的单臂任务且配置 `stop_on_done: false` 时才用固定步数路径，逐步执行物理钩子、递增环境计数，只在末步计算成功。Panda 托盘默认使用此路径。自定义桌面通过 YAML 开启。多臂 Dict 经过正常的动作还原和 `env.step`。固定预算或动作回放可用 `stop_on_done: false` 继续执行，日志仍保留到达原生时限的 `truncated` 标记。超过原生时限的结果仅用于该固定预算。实时适配要求存在本体状态、可恢复的场景快照、连续 Box 或多臂 Dict 动作及 RGB 相机。自定义任务若有未被物理快照记录的外观或内部状态，需自行同步并验证回放。需要原生向量环境、自定义观测模式或其他仿真后端时，使用以下 Python 接口，返回 Gym 包装器。这个入口不包含 StarVLA 的实时时钟。
 
 ```python
 from starVLA.simulation.maniskill import create
@@ -126,7 +126,7 @@ finally:
 | 运行中替换资产或新增物体 | 更新非负整数 `starvla_scene_version`。副本实现 `starvla_rebuild_scene(version, payload)`，重建相同结构并设置对应版本。后端重新获取传感器和状态布局。对象名或维度不匹配时停止。 |
 | 判定依赖过去的事件 | 在主环境重置、更新任务历史。推块的 `was_lifted` 就属于此类。重放从种子、重置参数和初态开始逐步执行原生动作。单帧渲染快照不用于从中途恢复训练或任务。 |
 
-可通过 `test_rendered_scene_matches_physics_at_exposure` 离线对照主环境与副本。该测试会额外渲染参考图，因此不要用它测实时性能。闭环运行只有一个在途渲染请求，繁忙时跳过新请求。首帧等待就绪，复用缓冲区前先复制图像。进程退出、错序或超时会中止本次运行。超时上限可在 YAML 中设置 `render_timeout_s`，默认 120 秒。
+可通过 `test_rendered_scene_matches_physics_at_exposure` 离线对照主环境与副本。该测试会额外渲染参考图，因此不要用它测实时性能。闭环运行最多保留一个在途渲染请求，繁忙时跳过新请求。首帧等待副本就绪，复用缓冲区前复制图像和状态。进程退出、错序、超时或回包迟到会中止本次运行。YAML 中的 `render_timeout_s` 默认 120 秒，从采样开始计时，包含首帧握手、管道收发和渲染。插件导出快照及序列化在主线程执行，耗时计入期限，无法抢占卡住的插件代码。
 
 ## 扩展桌面本体与策略
 
@@ -228,7 +228,9 @@ OUT=playground/Checkpoints/experiments/$ID
 
 三种模式均使用同一套 ManiSkill 原生控制器，Panda 托盘任务的末端位姿增量控制在计时前预热逆解。新记录包含 `controller_classes`。加载带该字段的 ACT 权重或回放新轨迹时校验控制器类名。旧权重没有此字段时仍可加载，无法追溯旧实现。实时运行受 CPU 负载影响，请重新测量超时，避免沿用旧版本数据。
 
-独立渲染进程接收场景快照，将两个 RGB 视角写入同一块共享内存，通过管道发送完成通知。主进程在物理步之间有余量时轮询，收到后复制一次供历史观测和录像使用。实时模式中最多有一个待处理快照，忙时跳过本次拍摄并保留最近可用图像。首帧、回合末尾和步进模式会等待渲染完成。
+采样落在控制周期中间时，在该物理步的 `_after_simulation_step` 之后拍摄。落在末子步时，等任务的 `_after_control_step` 完成再拍摄，仍使用该物理步编号。物理步超时在物理回调结束时统计，控制周期超时包含步末场景更新。
+
+主进程固定本次快照的内容，专用线程处理管道收发。独立渲染进程将选定的 RGB 视角写入共享缓冲区。主进程在物理步之间有余量时轮询，收到后复制一次供历史观测和录像使用。实时模式中最多有一个待处理快照，忙时跳过本次拍摄并保留最近可用图像。首帧、回合末尾和步进模式会等待渲染完成。
 
 ### 共享机器上的时序选项
 
@@ -296,6 +298,8 @@ SOURCE=playground/Datasets/ManiSkill-v3/PickCube-v1/motionplanning/trajectory.h5
 - 显式指定与源相同的 `--target-control` 会走同控制器回放，保留 `ik_guard_version` 并核对动作、关节轨迹与末帧物体位置。官方回放先写临时目录，整批通过才生成 `replayed/`。请使用新的输出路径。
 - 在线策略的独立复录同时检查控制前状态和最后一个动作后的状态。查看 `replay_joint_max_error`、`replay_actor_max_error_m`、`replay_arm_rejections` 和 `replay_action_guard`。任务成功、两类最大偏差均低于 0.001 且未发生手臂拒绝，才保存该回合。
 - `--dataset-format maniskill` 先渲染所有原生相机，再调用 `convert_to_lerobot`，保留真实相机名。使用 `--alignment latest`、`--action-representation native` 和对应控制器加载 ACT。该路径要求单臂 qpos，不含 TCP、相机时钟和异步时延。官方转换器会累计批内图像，大数据先分批，或使用默认逐回合写入。
+- 仅重放动作时，可以通过 `--config views.yaml` 重新选择、改名或调整视角顺序。例如将 `cameras: {front: base_camera}` 写入该文件，只导出前视。所选传感器须存在，机器人、控制器、本体状态、动作顺序、控制及物理频率仍须匹配。官方格式要求完整相机集合。合并归档和加载 ACT 时仍检查原有视角与顺序。
+- 对启用 IK 保护的记录，官方回放每次 `reset` 后重新核对基座并绑定当前求解器。即使任务成功，只要出现手臂拒绝也不发布该批数据。
 - 默认回放只在回合开始时恢复初态，再逐步执行原动作。校验实际动作、关节轨迹、末帧物体位置和成功状态，关节或位置偏差超过 0.001 时停止。缺少关节参考的旧归档入库前再独立执行一次。失败轨迹可用默认 `--replay` 诊断，不能导入训练集。完整写出才发布新目录，已有目标不会被覆盖。
 - `meta/starvla.json` 记录环境接口，`meta/replay.jsonl` 逐条记录核验结果。导入数据时，`episode` 指 LeRobot 编号，`replay_episode` 指本次读取的 HDF5 编号，`source_episode` 追溯到原始清单。官方转换器按 HDF5 键排序，三个编号可能不同。
 
@@ -443,9 +447,11 @@ CKPT=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint
 ### 数据和权重
 
 - 例中的回放假设第一条轨迹通过验证。数据按 50 Hz 控制步保存实际动作，20 Hz 双相机复用最近可用帧。LeRobot v3 的标准时间戳对应控制步，`timing` 是相对回合起点的拍摄、可用、观测和动作生效时刻（秒），首帧可为负。步进采集的耗时不能作为真实延迟使用。
+- 训练前对每种本体核对 `actual_control`、控制频率、相机和列布局。官方 qpos 使用原生传感器名与从 0 开始编号的关节、动作列。StarVLA 格式校验动作和三列本体状态的名称、顺序、类型及维度。仅通过本体描述校验的旧示范可同时省略两列辅助状态的名称。缺少这些信息的历史数据请从原始轨迹重新导出。已有权重的读取不需要重新导出训练数据。
 - 训练配方见 [act.yaml](configs/act.yaml)。使用 LeRobot 读取表格与分片信息，按顺序解码各路视频并驻留 CPU 内存。适用于小数据集，32 条 300 步示范约需 2.7 GiB 图像缓存。默认单进程取样，可用 `--workers` 调整。按回合划分，训练窗口不跨回合。预训练 ResNet18 使用 ImageNet 归一化，状态和动作只用训练回合的统计量，标准差下限为 0.01。推理自动反归一化动作。首次训练需在 Torch 缓存中准备官方 ResNet18 权重或允许下载。
 - 训练复用 StarVLA 的 VLATrainer、Accelerate 和训练状态管理。完整配置及切分、统计量见 `config.yaml`。训练总损失、L1 和 KL 见 `metrics.jsonl`。验证在推理模式下计算留出集归一化动作 L1。最低误差权重为 `best_loss.pt`，末步权重为 `final_model/pytorch_model.pt`，加载时保留相邻的配置目录结构。缺少可辨识动作配置的初版单文件 `act.pt` 需要重新训练。缺少独立训练配置或控制器元数据的早期 `act.pt` 不再加载，请用当前配方重新训练。
 - 续训使用原始训练命令附加 `--resume`，保留原定总步数。可用 `--stop-after N` 提前保存并退出，恢复时去掉该参数。只有 `checkpoints/steps_*_state/complete.json` 已发布的断点才能恢复。不要同时写入同一实验。
+- `--checkpoint` 与 `--select-from` 会忽略 YAML 中的脚本专家及其 `per_cell`、`attempts`、`teleop_port`、`teleop_input`。命令行同时指定模型和专家参数时会报错。
 - `--select-from` 用相同验证种子比较周期权重与最低 L1 权重，成功数相同时优先验证 L1 较低者。总配置记录 `select_from`，每个 `step_*/config.json` 记录实际评测的 `checkpoint`。只在独立测试种子上报告最终成绩。测试同一权重时建议分别跑 step 与 realtime_async。关节模式训练和评测须使用对应控制器及动作长度。
 
 ## 产物与复核

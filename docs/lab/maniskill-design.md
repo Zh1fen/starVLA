@@ -1,20 +1,20 @@
 # ManiSkill 技术债与验收清单
 
-**共 9 项技术债，分为 42 个验收子项。截至 Phase 2 已通过 17 个子项，24 个待验收，另有 1 个持续执行。** 这里记录后续要做的工作。已有成果和实验指标见[仿真回归](experiments/maniskill-simulation.md)和[Panda ACT](experiments/maniskill-panda-act.md)。具体命令见[操作手册](../../examples/simBenchmarks/ManiSkill/README.md)。
+**共 9 项技术债，分为 42 个验收子项。截至 Phase 2.1 已通过 17 个子项，24 个待验收，另有 1 个持续执行。** 这里记录后续要做的工作。已有成果和实验指标见[仿真回归](experiments/maniskill-simulation.md)和[Panda ACT](experiments/maniskill-panda-act.md)。具体命令见[操作手册](../../examples/simBenchmarks/ManiSkill/README.md)。
 
 已保存基线，验证 Franka Panda 和 PiPER X 的动作与运动学，完成仿真接口、独立渲染和 ACT 专项逻辑的整改。P0 先固定基线和接口，P1 再验证扩展与可比性，P2 开展新算法和规模化实验。这是工作顺序建议，编号沿用最初审查顺序。每条只在一处勾选，跨项依赖按编号引用。
 
 | 编号 | 原始问题 | 先查哪里 | 整项状态 |
 | --- | --- | --- | --- |
-| [D01](#d01) | 仿真公共层与 ManiSkill 耦合 | 环境接口、快照和插件 | [四项通过](experiments/maniskill-simulation.md#phase-2-仿真接口与独立渲染) |
+| [D01](#d01) | 仿真公共层与 ManiSkill 耦合 | 环境接口、快照和插件 | [四项已复核](experiments/maniskill-simulation.md#phase-21-复核) |
 | [D02](#d02) | 动作语义和运动学依赖 Panda | 两本体、四种表示和原生增量 | [八项已复核](experiments/maniskill-simulation.md#phase-11-复核) |
 | [D03](#d03) | 实时调度算法与运行器耦合 | 时钟、动作队列和推理线程 | 有基线，待拆分 |
 | [D04](#d04) | 训练入口依赖 ACT 和小数据集 | 数据、模型、训练接口 | 有基线，待通用化 |
-| [D05](#d05) | 历史实验逻辑进入公共策略 | 首帧红色参照、时间编码 | [三项通过](experiments/maniskill-simulation.md#phase-2-仿真接口与独立渲染) |
+| [D05](#d05) | 历史实验逻辑进入公共策略 | 首帧红色参照、时间编码 | [三项通过，补查 D05.3](experiments/maniskill-simulation.md#phase-21-复核) |
 | [D06](#d06) | 配置与运行参数复杂 | 命令、配置覆盖和依赖 | 待整理 |
 | [D07](#d07) | 评测协议不统一 | 实验条件、指标、失败统计 | 有记录，待定协议 |
 | [D08](#d08) | 缺少能区分异步算法的任务 | 专家技能、动态目标、对照实验 | 静态已验证，动态待做 |
-| [D09](#d09) | 工作树与可复现版本未对齐 | Git 标签、旧权重、测试证据 | 已到 `maniskill-phase2`，持续回归 |
+| [D09](#d09) | 工作树与可复现版本未对齐 | Git 标签、旧权重、测试证据 | 已到 `maniskill-phase2.1`，持续回归 |
 
 ## 六阶段整改路线
 
@@ -28,6 +28,8 @@ Phase 表示依赖顺序，P0、P1、P2 表示优先级。表中每个子项只�
 | Phase 3 | 实时时钟与异步执行 | D03.1、D03.2、D03.3、D03.4、D03.5 | 块长由模型声明，动作、控制、推理、相机频率独立。固定延迟和过期样例能逐步解释动作来源。量化时钟超时，调度算法可替换。 |
 | Phase 4 | 数据、专家、训练与配置 | D04.1、D04.2、D04.3、D04.4、D04.5、D04.6、D06.1、D06.2、D06.3、D08.1、D08.2、D08.5 | 复用官方专家并验证跨任务技能，核对并行采集隔离、原生记录与 LeRobot 对齐、分片读取、配置覆盖和恢复训练。补 PiPER X 闭环及 ACT 之外的真实模型验证。 |
 | Phase 5 | 标准协议、动态任务与异步算法 | D07.1、D07.2、D07.3、D07.4、D08.3、D08.4、D03.6 | 先选传送带抓取或移动目标跟踪，保留零速度对照。固定种子，扫描速度、延迟与频率，对比步进、实时同步、基础异步、RTC 和自研方法。能从原始日志重算分母、连续性和时序指标。 |
+
+[Phase 2.1 复核](experiments/maniskill-simulation.md#phase-21-复核)属于 Phase 2 的返工。审查发现的 9 个问题沿用上述编号。重新验收 D01.1、D01.3、D01.4 和 D05.3，同时复查双臂回放、IK 保护、权重选择和既有模型。总项数不变。
 
 **跨阶段依赖**　Phase 0 保存现行参数和逐回合结果，作为 D07.1 对照。Phase 2 先用可控运动和外观变化验证渲染。Phase 3 同步记录 D06.1 的频率冲突与 D07.3 的时序字段。Phase 4 从首次采集起保留 D07.4 所需的失败和剔除记录。Phase 5 复用前面的接口完成成对对照，单环境时延与并行吞吐分开报告。
 
@@ -58,10 +60,10 @@ Phase 1 在 [robot](../../starVLA/simulation/robot/) 中分开本体、离线运
 
 [公共接口](../../starVLA/simulation/environment.py)定义主环境、步结果和只读渲染副本。[执行循环](../../starVLA/simulation/evaluator.py)按环境提供的动作布局执行，[独立渲染](../../starVLA/simulation/renderer.py)管理进程和帧。原生控制、快照恢复、[轨迹与采集](../../starVLA/simulation/maniskill/collection.py)由后端持有。新增任务和本体的接入步骤见[手册](../../examples/simBenchmarks/ManiSkill/README.md)。
 
-- [x] **D01.1 · P0** 划清环境重置、动作执行、观测、时间戳、成功与终止、快照恢复、资源关闭的职责。用无需 ManiSkill 场景的假环境执行同一控制循环，检查异常退出恢复回调、线程及渲染进程。固定步长快速路径只让显式声明的任务使用。
+- [x] **D01.1 · P0** 划清环境重置、动作执行、观测、时间戳、成功与终止、快照恢复、资源关闭的职责。用无需 ManiSkill 场景的假环境执行同一控制循环，检查异常退出恢复回调、线程及渲染进程。固定步长快速路径只让显式声明的单臂任务使用。对照原生时限、显式固定预算及 Dict 动作。
 - [x] **D01.2 · P1** 保留原生任务、本体、逐步策略和整回合专家的扩展点。用仓库外模块注册任务与本体，主环境、渲染副本和采集重放均可加载。禁用插件后给出对应错误，回放不自动执行归档携带的任意模块。用同组动作对照两种本体的原生控制器、关节和物体轨迹。
-- [x] **D01.3 · P0** 验证**画面晚到**。用同一静态场景注入渲染延迟和丢帧，逐行核对采样步、可用时刻、消费时刻。`latest` 配当前状态，`aligned` 配曝光时状态。不得读取未来帧，队列不能无界积压。首帧、重置和子进程故障都要覆盖。
-- [x] **D01.4 · P0** 验证**同一时刻内容错误**。采样同一物理步的主环境和副本图，分别测移动刚体、目标变色、相机外参变化与场景重建。普通刚体位姿通常随快照同步。若额外的任务变量、材质或视觉标记缺失，明确传递或按仿真步重建。核对投影、遮挡、颜色和跨回合残留。用同步参考渲染做离线检查，剔除这部分额外负载对实时测量的影响。
+- [x] **D01.3 · P0** 验证**画面晚到**。用同一静态场景注入渲染延迟和丢帧，逐行核对采样步、可用时刻、消费时刻。`latest` 配当前状态，`aligned` 配曝光时状态。不得读取未来帧，队列不能无界积压。首帧、握手前后停读、迟到回包、复用状态缓冲、重置和子进程故障都要覆盖。
+- [x] **D01.4 · P0** 验证**同一时刻内容错误**。采样同一物理步的主环境和副本图，分别测移动刚体、目标变色、相机外参变化与场景重建。普通刚体位姿通常随快照同步。若额外的任务变量、材质或视觉标记缺失，明确传递或按仿真步重建。核对投影、遮挡、颜色和跨回合残留。对控制步末更新的场景，使用调度器实际交付的帧进行对照。用同步参考渲染做离线检查，剔除这部分额外负载对实时测量的影响。
 
 `test_host_readback_matches_native_rgb` 检查读回方式，`test_rendered_scene_matches_physics_at_exposure` 另行检查同刻画面。自定义材质、光源和场景结构需要任务提供同步接口。新动态任务仍须按 D08.3 单独验证。
 
@@ -136,7 +138,7 @@ Phase 1 在 [robot](../../starVLA/simulation/robot/) 中分开本体、离线运
 
 - [x] **D05.1 · P1** 将首帧红色参照、时间编码、锚点噪声和其他实验性特征按配置显式启用，隔离训练与推理的专有处理。用无红色目标、无任务真值、无计时输入运行默认策略，核对实际特征仍为双 RGB 和 16 维本体。更换相机与跨回合重置时不复用旧参照。
 - [x] **D05.2 · P1** 用固定观测比较新旧预处理、反归一化、预测目标与下发指令。实测配置齐全的相对平移和原生动作权重。旧 `tcp_targets` 和时间特征用定值样例验证。按本轮允许重训的决定，移除初版单文件和缺少控制器信息时的猜测加载，改验明确报错和当前配方重训。
-- [x] **D05.3 · P1** 将任务字段和本体假设移到明确适配边界。检查公共执行器、训练入口、回放与推理中固定的 TCP 下标、夹爪方向、缩放、相机名和旧布局回退。用不同关节数、顺序及视角的样例检验 D02 中的动作说明确实被使用。
+- [x] **D05.3 · P1** 将任务字段和本体假设移到明确适配边界。检查公共执行器、训练入口、回放与推理中固定的 TCP 下标、夹爪方向、缩放、相机名和旧布局回退。用不同关节数、顺序及视角的样例检验 D02 中的动作说明确实被使用。没有运动学描述的本体也要核对数据列和控制器。只回放动作时允许换视角，部署策略仍要求视角一致。
 
 ## D06
 
@@ -227,6 +229,8 @@ STARVLA_TEST_PHYSICS=1 STARVLA_TEST_PLANNER=1 python -m pytest -q tests/test_man
 - [时钟与队列](../../tests/test_maniskill_runtime.py)可从 `test_stale_prefix_is_skipped_and_future_replaced`、`test_camera_state_stays_aligned_during_delayed_delivery_and_drops` 和 `test_timing_uses_first_application_and_excludes_unused_chunks` 开始。
 - [本体与集成](../../tests/test_maniskill_integration.py)可从 `test_piper_x_vertical_ik_against_urdf`、`test_relative_tcp_chunk_anchor_and_legacy_modes` 和 `test_mode_identical_physics_for_same_actions` 开始。
 - [录制与重放](../../tests/test_maniskill_trajectories.py)可从 `test_official_motionplan_replay_and_dataset`、`test_dual_arm_actions_roundtrip` 和 `test_merge_rejects_duplicates_and_conflicting_configuration` 开始。
+
+[Phase 2.1 的复验表](experiments/maniskill-simulation.md#九个问题与复验依据)记录改动位置、测试入口和证据。D01.1 的时限与快速路径、D01.3 的阻塞与状态复用、D01.4 的控制步末采样和 D05.3 的无本体描述路径以复验为准。原表中的 7 组图像对照没有覆盖控制步末的调度顺序，早期测试也没有覆盖全部外接本体的训练入口。
 
 [Phase 1.1 复核](experiments/maniskill-simulation.md#phase-11-复核)补充了误放行、错列、保护版本与数值边界证据。D02.1、D02.4–D02.8 按修复版复验。D03.4 的手臂接受统计已有回归用例，调度器异常和重置仍归 Phase 3。下表保留原始验收记录。
 

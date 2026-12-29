@@ -4,9 +4,71 @@
 
 各节按验证时的代码和共享负载分别记录。脚本专家可读取初始场景信息，其抓放结果不能代表学习策略的表现。
 
+## Phase 2.1 复核
+
+2026-12-29 复查 `maniskill-phase2` 时发现 9 个问题，重新打开 D01.1、D01.3、D01.4 和 D05.3。修复提交 `1761b37`，阶段标签 `maniskill-phase2.1`。本节证据均在 SYSU 共享目录 `playground/Checkpoints/experiments/phase2_1_261229_1605/`。原 Phase 2 的记录保留在下一节。
+
+### 哪些结果要重新解释
+
+- **原生时限和演示预算分开。** 真实 PickCube 将原生时限覆盖为 2 步，运行预算为 4 步。开启 `stop_on_done` 在第 2 步停下，关闭时执行 4 步。两者都从第 2 步起记录截断。原始 PiPER X 演示从第 150 步起截断，固定回放继续到第 361 步。它验证能复现该段动作，不能据此报告原生时限内的任务成功率。
+- **画面必须在实际调度路径上取样。** 原测试在 `step` 返回后主动拍摄，漏掉控制周期最后一刻的任务更新。现用真实物理回调在第 10 个物理步结束时将方块从红色改为蓝色，直接取调度器交付的帧与主环境 RGB 对照。周期中间的曝光仍在对应物理步采样。
+- **任务成功与实时性分开。** 原 Panda 相对平移 ACT 使用步进与实时异步两种模式，种子 1501、1502，每回合执行 300 步。第 300 步同时达到原生时限并满足末帧成功条件，步进和实时异步各 2/2。两种模式各交付 242 帧，均未跳帧。实时异步等待新动作时保持了 4 步，控制周期超时 26/600，物理步超时 1,815/6,000。实时倍率约 1.0001、1.0002。只做了旧权重回归，两个种子的结果不能外推到其他场景。时钟误差仍归 D03。
+
+### 九个问题与复验依据
+
+| 审查发现 | 修复与验证范围 | 证据 |
+| --- | --- | --- |
+| 原生截断丢失 | 取实际包装器时限并按环境步数判定。用原生包装器对照无时限、2 步和 4 步，再跑上述 PickCube 实景 | `test_build_preserves_native_time_limit`、`test_real_native_horizon_and_fixed_budget` |
+| 控制边界曝光早于场景更新 | 物理步照常计时，控制边界等原生任务回调结束后再曝光。检查 500/50/20 Hz 的中间采样和 500/50/50 Hz 的逐周期采样。双视角实景共 7 组 | `test_exposure_includes_native_after_control_step`、`gpu02/sync/render.json` |
+| 官方重放重建后丢失 IK 保护 | 每次重置后重查基座并绑定新求解器。真实 Panda 强制重建后注入 1 次 IK 失败，记录 1 次拒绝。另用种子 4100、4101 强制重建，带保护的官方回放 2/2，301 步动作和关节参考逐项相等 | `proof01/guard.json`、`positive01/guard_positive.json`、`test_official_same_control_is_guarded_and_atomic` |
+| 无运动学描述的示范漏检 | 先校验本体、控制模式、频率、列顺序、维度与数据类型。双臂缺控制器、错编号、错列等拒绝训练。对外接本体的真实导出分别调换动作与三列状态的字段顺序，4/4 被拒绝。已知本体额外校验物理描述。两代数据 16 组配置可读，官方 qpos 的 890 帧旧示范和 159 帧新导出也能读取 | `test_act_validates_native_dataset_without_kinematic_spec`、`external.json`、`layouts02.json`、`logs/qpos0{1,2}.log` |
+| 大快照发送不受超时限制 | 单线程负责握手和管道收发，只保留一个请求。握手前后停读、迟到与恢复均有覆盖。另用 2 MiB 快照、80 ms 期限，停读时约 80.17 ms 报错，关闭耗时约 3.67 ms | `test_large_snapshot_timeout_includes_startup_and_send`、`ipc.json` |
+| 历史状态共用可写缓冲 | 保存控制时状态的独立副本。在三步复用缓冲测试中，两种对齐模式均保留 0、1、2 三次状态 | `test_observations_own_backend_scratch_buffer` |
+| 多臂走单臂快速路径 | 对 Dict 动作先还原，执行正常 `step`。真实双 Panda 额外开启快速路径标记，仍正常推进。另录制并回放 6 步，两臂关节和末帧物体位置偏差为零。未完成堆叠任务 | `test_multiarm_opt_in_still_unflattens_dict`、`test_dual_arm_actions_roundtrip` |
+| 原始动作回放锁死相机 | 允许重选视角，保留物理接口和频率检查。模型部署与轨迹合并仍检查传感器映射、顺序 | `sample01/verification.json`、`logs/audit01.log` |
+| 权重入口继承专家参数 | 显式模型覆盖 YAML 的专家策略及其专用参数，命令行冲突仍拒绝。覆盖两种入口、四类参数，并在带采集设置的 YAML 上加载原 ACT | `test_checkpoint_drops_inherited_expert_options_but_rejects_explicit`、`sample01/act_from_expert.yaml` |
+
+### 数据和时序交叉检查
+
+从 `maniskill_io_261227_1634` 的两种本体各选前两个回合。Panda 只导出前视，PiPER X 将腕部移到前视之前。4/4 可复现，1,023 条指令与 HDF5 逐项一致。Panda 的关节和末帧物体误差均为零。PiPER X 最大关节误差 0.000147，最大末帧物体位置误差 0.0000229 m。按 24 步动作块检查 Panda 的 255 个窗口与 PiPER X 的 676 个窗口。在关节和末端空间分别还原相对目标，最大分量误差低于 0.00000006。见 `sample01/views_report.json` 和 `logs/verify01.log`。
+
+静止与小幅往返各跑三个 100 步回合，物理 500 Hz、控制 50 Hz、相机 20 Hz。不加延迟时各交付 41 帧。额外延迟 125 ms 时，`latest` 和 `aligned` 在两组场景中均交付 14 帧、跳过 27 次。600 个控制步全部核对帧编号、曝光与可用时间、控制和曝光状态。见 `proof01/static/`、`proof01/moving/` 和 `logs/audit01.log`。这些结果只覆盖给定负载和场景。自定义外观仍需随快照同步，主线程上的插件导出和序列化无法被超时机制强制中断。
+
+### 复查 Phase 2.1
+
+| 环境 | 结果 | 日志 |
+| --- | --- | --- |
+| H200 CPU | 181 项通过，25 项跳过 | `logs/cpu03.log` |
+| H200 未安装 ManiSkill 的独立环境 | 33 项运行时测试通过 | `logs/noms02.log` |
+| A100 卡 2 首轮 | 198 项通过 | `logs/gpu01.log` |
+| A100 卡 2 最终，开启物理、Vulkan 和规划 | 206 项全部通过，耗时 491.65 秒 | `logs/gpu02.log` |
+
+各轮有重叠。相对 Phase 2 的 163 项净增 43 项。首轮后又补了双臂控制器、渲染进程握手后停读等用例，并让官方规划导出的示范通过实际 ACT 数据读取器。最终 pytest 报告 9,501 条弃用警告，来自 ManiSkill 对 NumPy 数组的处理（9,029）、旧日志方法（4）和 datasets 的标量转换（468）。升级依赖时应复查。
+
+`source.txt` 为代码提交，`logs/gpu02.sha256` 记录末轮核对的 21 个源码和测试文件。`evidence.sha256` 覆盖本批 154 个文件，清单自身的 SHA-256 为 `a003c0e2673f1189cd472d9b6140a5878922a683deee686dffdcddcd533f4eb6`。
+
+每批改动前先跑针对该问题的故障用例，日志见 `logs/red01.log` 至 `logs/red04.log`。前两批覆盖原生时限、采样、状态复用、快速路径、参数冲突、IK 和重渲染。第三批覆盖大快照及无本体描述时的训练入口。第四批进一步暴露双臂控制器缺项、错编号、指定控制与实际不符。中途 `logs/render01.log` 和 `logs/cpu01.log` 还暴露了测试环境缺少动作空间、错误回包被重复消费和历史相机描述检查的问题。对应的回放漂移、进程退出、基座旋转和限位测试均纳入最终回归。
+
+在仓库根目录使用已配置的 ManiSkill 环境。GPU 运行前还需要本机可用的 Vulkan、指定的计算卡和独立规划环境，见[操作手册](../../../examples/simBenchmarks/ManiSkill/README.md#准备环境)。
+
+```bash
+# H200 仅 CPU，使用已激活的仿真环境
+unset STARVLA_TEST_PHYSICS STARVLA_TEST_PLANNER STARVLA_TEST_DEMOS
+python -m pytest -q -p no:cacheprovider tests/test_maniskill_*.py
+
+# A100 完整回归，使用已验证的两种本体数据
+export STARVLA_TEST_DEMOS="$PWD/playground/Checkpoints/experiments/maniskill_phase1_261228_2155/lerobot"
+STARVLA_TEST_PHYSICS=1 STARVLA_TEST_PLANNER=1 python -m pytest -q -p no:cacheprovider tests/test_maniskill_*.py
+
+# 在共享存储上核对本批证据。最后一行需要当前代码与复核版本一致
+B=playground/Checkpoints/experiments/phase2_1_261229_1605
+(cd "$B" && sha256sum -c --quiet evidence.sha256)
+sha256sum -c --quiet "$B/logs/gpu02.sha256"
+```
+
 ## Phase 2 仿真接口与独立渲染
 
-2026-12-29 在 SYSU 完成 [D01](../maniskill-design.md#d01) 和 [D05](../maniskill-design.md#d05) 的七个子项。起点为 `maniskill-phase1.1`，源代码提交 `75f847f`，阶段标签 `maniskill-phase2`。以下路径相对于 `playground/Checkpoints/experiments/phase2_261229_1118/`。数据与权重保留在共享存储中。使用方法见[操作手册](../../../examples/simBenchmarks/ManiSkill/README.md)。
+2026-12-29 在 SYSU 首轮验收 [D01](../maniskill-design.md#d01) 和 [D05](../maniskill-design.md#d05) 的七个子项。起点为 `maniskill-phase1.1`，源代码提交 `75f847f`，阶段标签 `maniskill-phase2`。原生时限、控制步末曝光等后续修正见 [Phase 2.1 复核](#phase-21-复核)。以下路径相对于 `playground/Checkpoints/experiments/phase2_261229_1118/`。数据与权重保留在共享存储中。使用方法见[操作手册](../../../examples/simBenchmarks/ManiSkill/README.md)。
 
 H200 上的 CPU 回归通过 140 项，跳过 23 项。A100 卡 2 启用 Vulkan、物理与规划后，最终 163 项全部通过，pytest 报告 9,492 条警告。这些测试有重叠。上一版为 147 项，本次净增 16 项，覆盖环境接口、资源清理、插件、渲染、训练与候选权重配置。命令和结果见 `logs/cpu05.sh`、`logs/cpu05.log`、`logs/full02.sh`、`logs/full02.log`。首次 162 项回归及后续原生重放、旧 ACT 闭环见 `logs/accept01.log`。修复权重筛选后增加一项用例，再跑全部 163 项。复跑同刻对照图在 `full02/sync/`。
 
@@ -44,7 +106,7 @@ H200 上的 CPU 回归通过 140 项，跳过 23 项。A100 卡 2 启用 Vulkan�
 
 ### 两种本体与 ACT
 
-- 对同一批原生记录重放并导出 LeRobot。Panda 种子 4100、4101 共 301 步，PiPER X 种子 23、24 共 722 步。4/4 成功，1,023 条动作逐项等于 HDF5 原始动作，最大关节偏差 0.000147 rad，末帧物体位置最大偏差 0.0229 mm。核对每个控制步对应的帧号、时序和状态列。见 `accept01/native_*` 与 `accept01/lerobot/`。
+- 对同一批原生记录重放并导出 LeRobot。Panda 种子 4100、4101 共 301 步，PiPER X 种子 23、24 共 722 步。固定预算下 4/4 轨迹复现，1,023 条动作逐项等于 HDF5 原始动作，最大关节偏差 0.000147 rad，末帧物体位置最大偏差 0.0229 mm。核对每个控制步对应的帧号、时序和状态列。见 `accept01/native_*` 与 `accept01/lerobot/`。
 - 两种本体、关节和末端、绝对和固定锚点相对动作，共 8 种配方。每种执行两个已知目标序列，16/16 通过，绝对与相对两条路径的 TCP 最大差为 0.00527 mm。8 组 ACT 各更新一次，梯度均非零，重载输出最大差为 0。见 `logs/accept01.log`、`logs/matrix02.log`。
 - 两个有完整配置的真实 Panda 权重分别来自 `panda_native_261227_1530/plain/` 的 2,000 步 XYZ 相对模型和 `maniskill_phase1_1_261229_0934/native_act/` 的一步原生模型。固定两路无红色 RGB 和本体读数，在第 0、6 步核对归一化输入、网络输出、反归一化、目标和控制指令。20 个数组最大差为 0，阈值为 1e-6。见 `fixed_input.py`、`before.npz`、`after2.npz`。用 `tag_reference.py` 从旧 Git 标签直接加载原策略和后端，再与 `75f847f` 对照，数值仍完全一致。见 `logs/compare02.log`、`tag11.npz`、`candidate02.npz`。
 - 旧 `tcp_targets`、时间编码、红色参照和锚点噪声用定值样例核对。默认 ACT 只需要双 RGB 和本体状态。保留有配置的旧平移复现入口 `--legacy-tcp`。初版单文件或缺失控制器元数据时明确拒绝，改用当前配方重新训练。新相对末端模型用 `--action-space eef --action-representation relative`，不沿用旧版仅平移的语义。
