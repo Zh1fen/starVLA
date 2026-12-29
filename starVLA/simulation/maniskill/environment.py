@@ -2,6 +2,7 @@
 import re
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
+import sys
 
 import numpy as np
 
@@ -11,6 +12,14 @@ from .registry import create, factory, load_registry
 
 
 def build(cfg, camera=False):
+    # Linux 上反复建场后首次导入 PyArrow 25.0.1 可使 libarrow 的 jemalloc 线程崩溃。
+    # ACT 和 LeRobot 都可能间接加载它。主场景先初始化，独立渲染进程保持轻量。
+    if sys.platform == "linux" and not camera and str(cfg["render_device"]).startswith("sapien_cuda"):
+        try:
+            import pyarrow  # noqa: F401
+        except ModuleNotFoundError as exc:
+            if exc.name != "pyarrow":
+                raise
     kwargs = dict(cfg.get("env_kwargs", {}))
     if cfg.get("robot"):
         kwargs["robot_uids"] = cfg["robot"]

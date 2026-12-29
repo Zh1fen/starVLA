@@ -694,6 +694,37 @@ def test_inherited_fast_path_requires_explicit_opt_in():
     assert result.truncated and not result.terminated and not result.success
 
 
+@pytest.mark.parametrize("camera,available", [(False, True), (False, False), (True, True)])
+def test_arrow_init_precedes_primary_scene(monkeypatch, camera, available):
+    """模拟可选的 Arrow。既不加载原生动态库，也不依赖已安装的仿真器。"""
+    import builtins
+    import sys
+    from starVLA.simulation.maniskill import environment
+
+    events = []
+    original = builtins.__import__
+
+    def traced(name, *args, **kwargs):
+        if name == "pyarrow":
+            if not available:
+                raise ModuleNotFoundError(name, name=name)
+            events.append("arrow")
+            return SimpleNamespace()
+        return original(name, *args, **kwargs)
+
+    def create(*args, **kwargs):
+        events.append("scene")
+        return SimpleNamespace(unwrapped=SimpleNamespace())
+
+    monkeypatch.setattr(environment, "load_registry", lambda *_: ({}, {}))
+    monkeypatch.setattr(environment, "create", create)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(builtins, "__import__", traced)
+    cfg = dict(env_id="fixture", physics_hz=100, control_hz=20, size=8, render_device="sapien_cuda:0")
+    ms.build(cfg, camera=camera)
+    assert events == (["arrow", "scene"] if available and not camera else ["scene"])
+
+
 @pytest.mark.parametrize("limit", [None, 2, 4])
 def test_build_preserves_native_time_limit(monkeypatch, limit):
     """用上游真正的时限包装器做对照，裸环境本身不会给出 truncated。"""
