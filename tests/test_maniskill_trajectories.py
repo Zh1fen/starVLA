@@ -291,6 +291,13 @@ def test_official_motionplan_replay_and_dataset(tmp_path):
     actual = [json.loads(line) for line in (ds / "meta/replay.jsonl").read_text().splitlines()]
     assert len(raw.rows) == len(replay.rows) == info["total_episodes"] == len(actual) == 2
     assert info["total_frames"] == sum(row["elapsed_steps"] for row in raw.rows)
+    from omegaconf import OmegaConf
+    from examples.simBenchmarks.ManiSkill.train import CONFIG_DIR, Demonstrations
+    cfg = OmegaConf.load(CONFIG_DIR / "act.yaml")
+    dataset = Demonstrations(ds, cfg)
+    assert len(dataset) == info["total_frames"]
+    assert dataset[dataset.val[0]]["action"].shape == (24, 8)
+    assert cfg.framework.state_dim == 9
     assert [r["seed"] for r in actual] == [r["episode_seed"] for r in raw.rows]
     assert [r["source_episode"] for r in actual] == [0, 1]
     with raw.open() as inputs, replay.open() as outputs:
@@ -310,6 +317,10 @@ def test_dual_arm_actions_roundtrip(tmp_path):
     cfg = run.resolve_config(dict(env_id="TwoRobotStackCube-v1", size=96), {})
     env = tasks.make(cfg)
     ms.configure(env, cfg)
+    env.reset(seed=107)
+    env.starvla_fixed_horizon = True
+    ms.step(env, ms.action_layout(env, cfg)["neutral"], dict(cfg, stop_on_done=False))
+    assert env.elapsed_steps.item() == 1
     source = tmp_path / "dual"
     rec = native_recorder(env, source)
     actions = []
@@ -444,7 +455,7 @@ def test_verify_terminal_state_and_ik(monkeypatch, record, fault):
 
 @pytest.mark.parametrize("fault", ["none", "ik", "action"])
 def test_official_same_control_is_guarded_and_atomic(tmp_path, monkeypatch, fault):
-    from mani_skill.trajectory import replay_trajectory as official
+    import torch
     from starVLA.simulation.maniskill import trajectory
     from starVLA.simulation.robot.action import describe
     from starVLA.simulation.robot.embodiment import embodiment
@@ -465,10 +476,23 @@ def test_official_same_control_is_guarded_and_atomic(tmp_path, monkeypatch, faul
     def make(cfg, camera=False):
         env = env_stub()
         env.agent.control_mode = mode
-        env.solver = Solver()
-        env.agent.controller = SimpleNamespace(controllers={"arm": SimpleNamespace(kinematics=env.solver)})
+        def reset(seed, options):
+            assert options["reconfigure"]
+            env.solver = Solver()
+            solvers.append(env.solver)
+            env.agent.controller = SimpleNamespace(controllers={"arm": SimpleNamespace(kinematics=env.solver)})
+            env.seed = seed
+
+        def step(action):
+            if fault == "ik" and env.seed == 72:
+                env.solver.compute_ik()
+            return None, None, False, False, {"success": True}
+
+        env.agent.robot = SimpleNamespace(pose=SimpleNamespace(raw_pose=torch.tensor([0., 0, 0, 1, 0, 0, 0])))
         env.single_action_space = gym.spaces.Box(-1., 1., (7,))
-        env.close = lambda: None
+        env.reset, env.step = reset, step
+        env.close = env.flush_trajectory = lambda: None
+        env.reset(0, {"reconfigure": True})
         return env
 
     def record(env, folder, *_):
@@ -476,16 +500,10 @@ def test_official_same_control_is_guarded_and_atomic(tmp_path, monkeypatch, faul
         sample(folder, np.full((3, 7), .1 if fault == "action" else 0., np.float32))
         return env
 
-    def play(args, env, original, _, rows, data):
-        assert args.target_control_mode is None and original is None
-        assert "compute_ik" in vars(env.solver) and len(rows) == 1
-        if fault == "ik" and rows[0]["episode_id"] == 2:
-            env.solver.compute_ik()
-        return SimpleNamespace(successful_replays=1)
-
+    # 使用 ManiSkill 官方循环本身，包括它在每回合开始时调用的 reset。
+    solvers = []
     monkeypatch.setattr(ms, "configure", lambda *_: None)
     monkeypatch.setattr(trajectory, "native_recorder", record)
-    monkeypatch.setattr(official, "replay_cpu_sim", play)
     if fault == "none":
         out.mkdir()  # 旧的 Phase 1 复录脚本会预建空目录。
         result, target = trajectory.replay_official(archive, cfg, make, out, target_control=mode)
@@ -496,3 +514,20 @@ def test_official_same_control_is_guarded_and_atomic(tmp_path, monkeypatch, faul
         with pytest.raises((ValueError, RuntimeError), match="拒绝|官方回放动作"):
             trajectory.replay_official(archive, cfg, make, out, target_control=mode)
         assert not out.exists()
+    assert len(solvers) == 3 and all("compute_ik" not in vars(item) for item in solvers)
+
+
+@pytest.mark.parametrize("option", ["--checkpoint", "--select-from"])
+@pytest.mark.parametrize("setting", [dict(per_cell=4), dict(attempts=500), dict(teleop_port=0),
+                                     dict(teleop_input="input.jsonl")])
+def test_checkpoint_drops_inherited_expert_options_but_rejects_explicit(option, setting):
+    parser = run.build_parser()
+    raw = dict(policy="teleop" if next(iter(setting)).startswith("teleop") else "feedback", **setting)
+    argv = [option, "experiment"]
+    cfg, _, solver = run.prepare(parser.parse_args(argv), parser, raw)
+    assert solver is None and not setting.keys() & cfg.keys()
+    key, value = next(iter(setting.items()))
+    with pytest.raises(SystemExit):
+        run.prepare(parser.parse_args(argv + ["--"+key.replace("_", "-"), str(value)]), parser, raw)
+    with pytest.raises(SystemExit):
+        run.prepare(parser.parse_args(argv + ["--policy", "hold"]), parser, raw)

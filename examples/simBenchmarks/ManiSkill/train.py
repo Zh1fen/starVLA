@@ -58,31 +58,75 @@ def read_view(data, key, size):
     return images
 
 
+def _check_controls(meta):
+    """按 ManiSkill MultiAgent 的本体编号对齐控制模式，字典存储顺序不影响结果。"""
+    robots = meta["robot_type"].split("+")
+    actual = meta.get("actual_control")
+    if isinstance(actual, dict):
+        keys = [f"{uid}-{i}" for i, uid in enumerate(robots)]
+        if set(actual) != set(keys):
+            raise ValueError("actual_control 与各臂的本体编号不一致")
+        modes = [actual[key] for key in keys]
+    else:
+        modes = [actual]
+    if len(modes) != len(robots) or any(not isinstance(v, str) or not v.strip() for v in modes):
+        raise ValueError("采集记录缺少有效的 actual_control")
+    requested = meta.get("control")
+    if requested is not None:
+        if isinstance(requested, str):
+            requested = [requested] * len(robots)
+        if requested != modes and requested != actual:
+            raise ValueError("指定的 control 与实际执行的 actual_control 不一致")
+
+
 def check_dataset_layout(data, meta, fps):
-    """新导出每个状态列都有名称。仅兼容本体和控制器布局已验证的旧无名列。"""
+    """所有本体先核对 LeRobot 与采集清单，仅已知本体再校验物理模型。"""
     from starVLA.simulation.robot.embodiment import check_guard_version, validate_layout
     from starVLA.simulation.robot.action import target_names
 
-    validate_layout(meta)
-    check_guard_version(meta)
     features = data.meta.features
-    expected = meta["state_names"]
-    if (meta["robot_type"] != data.meta.info["robot_type"] or fps != meta["control_hz"]
-            or expected != features["observation.state"].get("names")
-            or meta["action_names"] != features["action"].get("names")):
-        raise ValueError("LeRobot 中的本体、频率或字段顺序与记录不一致")
+    if (not isinstance(meta.get("robot_type"), str) or not meta["robot_type"]
+            or meta["robot_type"] != data.meta.info.get("robot_type")
+            or not np.isfinite(fps) or fps <= 0 or fps != meta.get("control_hz")):
+        raise ValueError("LeRobot 本体或控制频率与采集记录不一致")
+    _check_controls(meta)
+    for key in ("state_names", "action_names"):
+        fields = meta.get(key)
+        if (not isinstance(fields, list) or not fields or any(not isinstance(k, str) or not k for k in fields)
+                or len(set(fields)) != len(fields)):
+            raise ValueError(f"{key} 必须是非空且无重复的字段列表")
+    spec = meta.get("robot_spec")
+    check_guard_version(meta)
+    if spec is not None:
+        validate_layout(meta)
+
+    def check_column(key, names, *, unnamed=False):
+        feature = features.get(key, {})
+        if (feature.get("dtype") != "float32" or tuple(feature.get("shape", ())) != (len(names),)
+                or feature.get("fps", fps) != fps or (not unnamed and feature.get("names") != names)):
+            raise ValueError(f"{key} 的类型、维度、频率或字段顺序不符，请重新导出示范")
+
+    state, actions = meta["state_names"], meta["action_names"]
+    if meta.get("observation") == "qpos":
+        # 官方转换器写入按原顺序编号的列，并在转换阶段逐项核对原始 HDF5。
+        qdim = meta.get("qdim")
+        if type(qdim) is not int or not 0 < qdim <= len(state):
+            raise ValueError("官方 qpos 示范的关节维度无效")
+        check_column("observation.state", [f"joint_{i}" for i in range(qdim)])
+        check_column("action", [f"action_{i}" for i in range(len(actions))])
+        return
+
+    check_column("observation.state", state)
+    check_column("action", actions)
     keys = ("observation.current_state", "observation.camera_state")
-    if any(key not in features for key in keys):
-        raise ValueError("完整状态示范需要控制时和相机曝光时两列状态")
-    unnamed = all(features[key].get("names") is None for key in keys)
+    # 早期已验证本体的两列辅助状态同时无名。外接本体不得通过猜测顺序训练。
+    unnamed = spec is not None and all(features.get(k, {}).get("names") is None for k in keys)
     for key in keys:
-        feature = features[key]
-        shape = tuple(feature.get("shape", (len(expected),)))
-        if shape != (len(expected),) or (not unnamed and feature.get("names") != expected):
-            raise ValueError(f"{key} 与本体状态顺序或维度不一致")
-    if ("controller.target" in features
-            and features["controller.target"].get("names") != target_names(meta["robot_spec"])):
-        raise ValueError("controller.target 顺序与本体或末端目标不一致")
+        check_column(key, state, unnamed=unnamed)
+    if "controller.target" in features:
+        if spec is None:
+            raise ValueError("controller.target 缺少对应的本体描述")
+        check_column("controller.target", target_names(spec))
 
 
 def physical_targets(data, cfg, columns, bounds, anchors):
@@ -161,6 +205,12 @@ class Demonstrations:
         d.root = str(root)
         d.fps = data.meta.fps
         d.frames = len(data)
+        meta = root/"meta"/"starvla.json"
+        if not meta.is_file():
+            raise ValueError("缺少 meta/starvla.json，请从原生轨迹重新导出 LeRobot 数据集")
+        simulation = json.loads(meta.read_text())
+        check_dataset_layout(data, simulation, d.fps)
+        d.simulation = simulation
         f.action_dim = data.meta.features["action"]["shape"][0]
         f.state_dim = data.meta.features["observation.state"]["shape"][0]
         f.image_keys = [k.split(".", 2)[2] for k in data.meta.features if k.startswith("observation.images.")]
@@ -171,23 +221,20 @@ class Demonstrations:
         if h != w or channels != 3:
             raise ValueError("示范解码器要求方形 RGB 图像")
         f.image_size = [h, w]
-        meta = root/"meta"/"starvla.json"
-        if not meta.is_file():
-            raise ValueError("缺少 meta/starvla.json，请从原生轨迹重新导出 LeRobot 数据集")
-        simulation = json.loads(meta.read_text())
-        d.simulation = simulation
+        cameras = simulation.get("cameras")
+        if not isinstance(cameras, dict) or not cameras or simulation.get("size", h) != h:
+            raise ValueError("示范相机或图像尺寸与仿真配置不一致")
         if d.simulation.get("observation") == "qpos":
             if d.alignment != "latest" or legacy.action_representation(d) != "native" or d.get("initial_red_view"):
                 raise ValueError("官方格式只有同步 qpos 和原生动作，其他配方请使用 StarVLA 格式")
-            if f.state_dim != d.simulation.qdim or set(f.image_keys) != set(d.simulation.native_cameras):
-                raise ValueError("官方格式的本体维度或传感器与环境不符")
-        elif "action" not in d and "robot_spec" in d.simulation:
-            check_dataset_layout(data, simulation, d.fps)
-        key = "observation.camera_state" if d.alignment == "aligned" else "observation.current_state"
-        if d.simulation.get("observation") == "qpos":
+            if (set(f.image_keys) != set(simulation.get("native_cameras", ()))
+                    or set(f.image_keys) != set(cameras.values()) or len(f.image_keys) != len(cameras)):
+                raise ValueError("官方格式的传感器与环境不符")
             key = "observation.state"
-        elif list(d.simulation.cameras) != list(f.image_keys):
-            raise ValueError("示范图像顺序与仿真相机布局不一致")
+        else:
+            if list(cameras) != list(f.image_keys):
+                raise ValueError("示范图像顺序与仿真相机布局不一致")
+            key = "observation.camera_state" if d.alignment == "aligned" else "observation.current_state"
         if key not in data.meta.features:
             raise ValueError(f"缺少 {key}，请重新导出当前格式的示范")
         fields = [key, "action", "episode_index"]
@@ -200,6 +247,8 @@ class Demonstrations:
             if not (columns["episode_index"][start:end] == i).all():
                 raise ValueError(f"第 {i} 个回合的行索引不匹配")
         x, a = columns[key], columns["action"]
+        if x.shape != (len(data), f.state_dim) or a.shape != (len(data), f.action_dim):
+            raise ValueError("实际状态或动作数组与 LeRobot 特征维度不一致")
         if not np.isfinite(x).all() or not np.isfinite(a).all():
             raise ValueError("数据集中存在非有限值")
         mode = legacy.action_representation(d)

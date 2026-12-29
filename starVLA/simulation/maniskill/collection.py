@@ -83,8 +83,8 @@ def run_series(cfg, make, out, *, source=None, record=False, dataset=None, check
         owner = stack.enter_context(ExitStack())
         owner.callback(env.close)
         ms.configure(env, cfg)
-        if source and "controller_classes" in source.recorded:
-            ms.check_interface(source.recorded, cfg)
+        if source and source.recorded:
+            ms.check_interface(source.recorded, cfg, replay=True)
         policy = load_policy(checkpoint, cfg) if checkpoint else None
         (out / "config.json").write_text(json.dumps(
             dict(cfg, checkpoint=checkpoint, dataset=dataset, replay=source.path if source else None),

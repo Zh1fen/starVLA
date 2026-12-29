@@ -157,10 +157,11 @@ def check_guard_version(cfg):
             raise ValueError("末端控制保护缺少本体描述")
 
 
-def check_interface(recorded, current):
-    """训练、评测和动作重放共用字段约定。旧记录可能缺少控制器类名。"""
-    for key in ("robot_type", "actual_control", "action_names", "state_names", "cameras", "controller_classes"):
-        if key == "controller_classes" and key not in recorded:
+def check_interface(recorded, current, *, replay=False):
+    """动作回放可以重新选镜头。模型输入与合并的归档仍要求同一相机布局。"""
+    for key in ("robot_type", "actual_control", "action_names", "state_names", "controller_classes",
+                "control_hz", "physics_hz"):
+        if key in ("controller_classes", "control_hz", "physics_hz") and key not in recorded:
             continue
         if key not in recorded or key not in current or recorded[key] != current[key]:
             raise ValueError(f"示范和运行环境的 {key} 不一致")
@@ -177,5 +178,8 @@ def check_interface(recorded, current):
         del a["world_from_base"], b["world_from_base"]
         if a != b:
             raise ValueError("示范和运行环境的本体或控制器不一致")
-    if list(recorded["cameras"]) != list(current["cameras"]):
-        raise ValueError("示范和运行环境的相机顺序不一致")
+    if not replay:
+        if "cameras" not in recorded or recorded["cameras"] != current.get("cameras"):
+            raise ValueError("示范和运行环境的 cameras 不一致")
+        if list(recorded["cameras"]) != list(current["cameras"]):
+            raise ValueError("示范和运行环境的相机顺序不一致")

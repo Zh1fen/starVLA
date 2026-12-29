@@ -1,6 +1,6 @@
 """单场景 ManiSkill 后端。所有原生控制器和物理回调只在这里接入。"""
 import re
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 
 import numpy as np
@@ -31,6 +31,8 @@ def build(cfg, camera=False):
                      num_envs=1, sim_backend="physx_cpu", render_backend=cfg["render_device"],
                      sim_config=sim, sensor_configs=sensors, obs_mode="rgb" if camera else obs, **kwargs)
     env = wrapped.unwrapped
+    # 原生物理钩子需要裸环境。保留 TimeLimitWrapper 的实际时限，包括 gym.make 覆盖值。
+    env._starvla_max_episode_steps = getattr(wrapped, "_max_episode_steps", getattr(spec, "max_episode_steps", None))
     return env
 
 
@@ -121,7 +123,20 @@ def check_base(env, cfg):
 
 
 @contextmanager
-def guarded_ik(env, guard=None, cfg=None):
+def _overrides(obj, **methods):
+    """退出时还原原本的实例方法，类方法交还给描述符。"""
+    with ExitStack() as stack:
+        for key, value in methods.items():
+            if key in vars(obj):
+                stack.callback(setattr, obj, key, vars(obj)[key])
+            else:
+                stack.callback(delattr, obj, key)
+            setattr(obj, key, value)
+        yield
+
+
+@contextmanager
+def guarded_ik(env, guard=None, cfg=None, *, after_reset=False):
     """新末端策略与其回放共用同一限速器。原生控制器仅求解一次，失败时保持实测关节。"""
     if cfg is not None:
         check_guard_version(cfg)
@@ -131,12 +146,39 @@ def guarded_ik(env, guard=None, cfg=None):
     if guard is None or guard.codec.fmt.space != "eef":
         yield guard
         return
+    if not after_reset:
+        with _guard_solver(env, guard):
+            yield guard
+        return
+
+    # replay_cpu_sim 内部调用 reset，可能重建机器人。旧求解器必须先解绑。
+    reset = env.reset
+    bound = False
+    with ExitStack() as solver:
+        def rebind(*args, **kwargs):
+            nonlocal bound
+            solver.close()
+            result = reset(*args, **kwargs)
+            if cfg is not None:
+                check_base(env, cfg)
+            guard.last = None
+            solver.enter_context(_guard_solver(env, guard))
+            bound = True
+            return result
+
+        with _overrides(env, reset=rebind):
+            yield guard
+            if not bound:
+                raise RuntimeError("官方回放未执行 reset，无法确认 IK 保护")
+
+
+@contextmanager
+def _guard_solver(env, guard):
     from time import perf_counter
 
     arm = env.agent.controller.controllers["arm"]
     solver = arm.kinematics
     original = solver.compute_ik
-    overridden = "compute_ik" in vars(solver)
 
     def reject(reason):
         if reason:
@@ -166,14 +208,8 @@ def guarded_ik(env, guard=None, cfg=None):
         safe = guard.joint_goal(q, _array(arm.qpos))
         return reject(None) if safe is None else result.new_tensor(safe).reshape_as(result)
 
-    solver.compute_ik = checked
-    try:
-        yield guard
-    finally:
-        if overridden:
-            solver.compute_ik = original
-        else:
-            del solver.compute_ik
+    with _overrides(solver, compute_ik=checked):
+        yield
 
 
 def configure(env, cfg):
@@ -276,34 +312,49 @@ def clock_hooks(env, clock):
         clock.wait()
         before()
 
-    def post():
-        after()
-        clock.finish()
+    after_control = getattr(env, "_after_control_step", None)
+    pending_tick = None
 
-    names = ("_before_simulation_step", "_after_simulation_step")
-    previous = {name: vars(env)[name] for name in names if name in vars(env)}
-    env._before_simulation_step, env._after_simulation_step = pre, post
-    try:
+    def post():
+        nonlocal pending_tick
+        after()
+        if after_control is None:
+            clock.finish()
+        else:
+            pending_tick = clock.finish(defer_boundary=True)
+
+    def control_done():
+        nonlocal pending_tick
+        after_control()
+        # 末子步的曝光必须包含任务在控制步末更新的标记、相机和外观。
+        if pending_tick is not None:
+            clock.capture(pending_tick)
+            pending_tick = None
+
+    hooks = {"_before_simulation_step": pre, "_after_simulation_step": post}
+    if after_control is not None:
+        hooks["_after_control_step"] = control_done
+    with _overrides(env, **hooks):
         yield
-    finally:
-        for name in names:
-            if name in previous:
-                setattr(env, name, previous[name])
-            else:
-                delattr(env, name)
 
 
 def step(env, action, cfg):
     # 只有明确支持末步判定的单臂任务才允许跳过逐步奖励和观测计算。
     fixed = getattr(env, "__dict__", {}).get("starvla_fixed_horizon", vars(type(env)).get("starvla_fixed_horizon"))
-    if fixed is True and not cfg.get("stop_on_done", True):
+    # configure 只支持连续 Box 或由 Box 组成的多臂 Dict，后者的 shape 为 None。
+    if fixed is True and not cfg.get("stop_on_done", True) and env.single_action_space.shape is not None:
         env._step_action(action)
         env._elapsed_steps += 1
-        return StepResult()
-    import gymnasium as gym
-    _, _, terminated, truncated, info = env.step(gym.spaces.unflatten(env.single_action_space, action))
-    return StepResult(bool(info["success"].item()) if "success" in info else None,
-                      bool(terminated.item()), bool(truncated.item()))
+        success, terminated, truncated = None, False, False
+    else:
+        import gymnasium as gym
+        _, _, term, trunc, info = env.step(gym.spaces.unflatten(env.single_action_space, action))
+        success = bool(info["success"].item()) if "success" in info else None
+        terminated, truncated = bool(term.item()), bool(trunc.item())
+    limit = getattr(env, "_starvla_max_episode_steps", None)
+    if limit is not None:
+        truncated = truncated or env.elapsed_steps.item() >= limit
+    return StepResult(success, terminated, truncated)
 
 
 class Environment:

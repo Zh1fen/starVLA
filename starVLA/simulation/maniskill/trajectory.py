@@ -337,10 +337,10 @@ def _replay_official(source, cfg, make, out, target_control, rgb):
             raise ValueError("多臂 Dict 动作请使用 StarVLA 回放，官方 CPU 回放只接受扁平动作")
         try:
             ms.configure(env, target)
-            if source.recorded and "controller_classes" in source.recorded:
+            if source.recorded:
                 baseline = dict(cfg)
                 ms.configure(original if original is not None else env, baseline)
-                ms.check_interface(source.recorded, baseline)
+                ms.check_interface(source.recorded, baseline, replay=True)
             recorded = native_recorder(env, out, "replay", "ManiSkill replay_cpu_sim")
         except BaseException:
             env.close()
@@ -353,7 +353,8 @@ def _replay_official(source, cfg, make, out, target_control, rgb):
         batches = [[r] for r in source.rows] if "ik_guard_version" in cfg else [source.rows]
         successes = 0
         for batch in batches:
-            with ms.guarded_ik(original if original is not None else env, cfg=cfg) as guard:
+            actor = original if original is not None else env
+            with ms.guarded_ik(actor, cfg=cfg, after_reset=True) as guard:
                 result = official.replay_cpu_sim(args, recorded, original, None, deepcopy(batch), data)
             if guard and guard.rejections:
                 raise RuntimeError(f"回合 {batch[0]['episode_id']} 官方回放手臂拒绝 {guard.rejections} 次，"

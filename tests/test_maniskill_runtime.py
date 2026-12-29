@@ -290,6 +290,7 @@ def test_replay_rejects_drift_even_if_task_successful(monkeypatch):
 
     class Env:
         starvla_fixed_horizon = True
+        single_action_space = np.empty(7)
         _elapsed_steps = 0
 
         def _step_action(self, action):
@@ -502,7 +503,10 @@ def test_timeout_reset_and_episode_cache():
                 camera.receive(True)
         finally:
             gate.set()
-            camera.timeout = 10.
+        camera._reply.result(timeout=10)
+        with pytest.raises(TimeoutError, match="迟到"):
+            camera.receive()
+        camera.timeout = 10.
         env.value = 5
         frame = camera.reset(env, dict(seed=2))
         assert camera.episode == frame["episode_id"] == 1 and frame["tick"] == 0
@@ -542,3 +546,72 @@ def test_physics_hook_restores_class_methods_after_failure():
         with clock_hooks(env, Clock(config("step"), None)):
             env._before_simulation_step()
     assert not vars(env)
+
+
+@pytest.mark.parametrize("alignment", ["aligned", "latest"])
+def test_observations_own_backend_scratch_buffer(alignment):
+    from starVLA.simulation.evaluator import run_episode
+
+    class ReusingScene(_Scene):
+        def __init__(self):
+            super().__init__()
+            self.scratch = np.empty(2, dtype=np.float32)
+
+        def observe(self):
+            self.scratch[:] = (self.value, self.steps)
+            return self.scratch
+
+    cfg = _camera_config("step", steps=3, alignment=alignment)
+    cfg.update(physics_hz=50, control_hz=50, camera_hz=50)
+    with closing(ReusingScene()) as env, closing(Camera(_Replica, cfg)) as camera:
+        _, _, frames = run_episode(env, camera, cfg, lambda obs: np.ones((4, 2)), 42)
+        env.scratch[:] = -1
+    for key in ("current_state", "state", "camera_state"):
+        assert [obs[key][1] for obs, _ in frames] == [0, 1, 2]
+
+
+class _DelayedStartup(_Replica):
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        cfg["ready"].set()
+        assert self.gate.wait(timeout=3)
+
+    def render(self, packet, reset, views):
+        return super().render(packet[0], reset, views)
+
+
+def _pause_after_handshake(pipe, factory, cfg, buffer):
+    # 就绪后仍可能停读。模拟正常握手后读端被抢占，确保 2 MiB 的 send 本身也受限。
+    pipe.send(None)
+    cfg["ready"].set()
+    cfg["gate"].wait(timeout=3)
+    pipe.close()
+
+
+@pytest.mark.parametrize("mode", ["step", "realtime_async"])
+@pytest.mark.parametrize("handshake", [False, True])
+def test_large_snapshot_timeout_includes_startup_and_send(mode, handshake, monkeypatch):
+    """在真实双工管道的握手前、后分别停读，控制线程都应在期限内退出。"""
+    from starVLA.simulation import renderer
+    from time import perf_counter
+    from threading import enumerate as threads
+
+    ctx = mp.get_context("spawn")
+    ready, gate = ctx.Event(), ctx.Event()
+    cfg = _camera_config(mode, gate=gate, ready=ready, render_timeout_s=.05)
+    env = _Scene()
+    env.capture_render_state = lambda tick: bytearray(2 * 1024 * 1024)
+    if handshake:
+        monkeypatch.setattr(renderer, "_render", _pause_after_handshake)
+    with closing(Camera(_DelayedStartup, cfg)) as camera:
+        assert ready.wait(15)
+        start = perf_counter()
+        try:
+            with pytest.raises(TimeoutError, match="超时"):
+                camera.reset(env, dict(seed=1))
+            assert perf_counter()-start < 1
+            assert camera.pending is not None
+        finally:
+            gate.set()
+    assert not camera.worker.is_alive()
+    assert not any(t.name.startswith("simulation-render") for t in threads())

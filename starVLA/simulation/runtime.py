@@ -47,13 +47,16 @@ class Clock:
         if self.ticks % self.control_period == 0:
             self.applied = perf_counter()
 
-    def finish(self):
+    def finish(self, *, defer_boundary=False):
+        """立即计物理步耗时。若任务还要更新场景，返回本次应在控制步末曝光的时刻。"""
         self.ticks += 1
         if self.realtime:
             late = perf_counter() - (self.start + self.ticks / self.hz)
             self.overruns += late > 0
             self.lateness_ms.append(max(0., late * 1000))
         if self.ticks * self.camera // self.hz != (self.ticks-1) * self.camera // self.hz:
+            if defer_boundary and self.ticks % self.control_period == 0:
+                return self.ticks
             self.capture(self.ticks)
 
 

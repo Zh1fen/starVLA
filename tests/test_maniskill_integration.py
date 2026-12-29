@@ -169,7 +169,9 @@ def test_step_budget_and_stop_defaults():
 
 
 def test_fixed_horizon_requires_task_opt_in_and_advances_elapsed_steps():
-    env = SimpleNamespace(starvla_fixed_horizon=True, _elapsed_steps=0)
+    gym = pytest.importorskip("gymnasium")
+    env = SimpleNamespace(starvla_fixed_horizon=True, _elapsed_steps=0,
+                          single_action_space=gym.spaces.Box(-1., 1., (1,)))
     events = []
     env._step_action = events.append
     result = ms.step(env, 3, {"stop_on_done": False})
@@ -690,3 +692,106 @@ def test_inherited_fast_path_requires_explicit_opt_in():
 
     result = ms.step(Child(), np.zeros(2, np.float32), dict(stop_on_done=False))
     assert result.truncated and not result.terminated and not result.success
+
+
+@pytest.mark.parametrize("limit", [None, 2, 4])
+def test_build_preserves_native_time_limit(monkeypatch, limit):
+    """用上游真正的时限包装器做对照，裸环境本身不会给出 truncated。"""
+    gym = pytest.importorskip("gymnasium")
+    pytest.importorskip("mani_skill")
+    import torch
+    from mani_skill.utils.registration import TimeLimitWrapper
+    from starVLA.simulation.maniskill import environment
+
+    class Raw(gym.Env):
+        single_action_space = gym.spaces.Box(-1., 1., shape=(1,))
+        device = "cpu"
+        num_envs = 1
+
+        def reset(self, **kwargs):
+            self.elapsed_steps = torch.zeros(1, dtype=torch.int32)
+
+        def step(self, action):
+            self.elapsed_steps += 1
+            done = self.elapsed_steps == 3
+            return None, None, done, torch.zeros_like(done), {"success": done}
+
+    native = TimeLimitWrapper(Raw(), max_episode_steps=limit)
+    monkeypatch.setattr(environment, "create", lambda *a, **kw: native)
+    monkeypatch.setattr(environment, "load_registry", lambda *_: ({}, {}))
+    cfg = dict(env_id="fixture", physics_hz=100, control_hz=20, size=8, render_device="none")
+    env = ms.build(cfg)
+    action = np.zeros(1, np.float32)
+    native.reset()
+    expected = [bool(native.step(action)[3].item()) for _ in range(5)]
+    env.reset()
+    assert [ms.step(env, action, cfg).truncated for _ in range(5)] == expected
+    env.reset()
+    for step in range(1, 6):
+        result = ms.step(env, action, cfg)
+        if result.done:
+            break
+    assert step == min(limit or 5, 3)
+    assert result.success is (step == 3)
+
+
+@pytest.mark.parametrize("camera_hz,expected", [
+    (20, [(25, 2), (50, 5), (75, 7), (100, 10)]),
+    (50, [(10*i, i) for i in range(1, 11)]),
+])
+def test_exposure_includes_native_after_control_step(camera_hz, expected):
+    pytest.importorskip("mani_skill")
+    from mani_skill.envs.sapien_env import BaseEnv
+    from starVLA.simulation.runtime import Clock
+
+    class Scene:
+        agent = None
+        gpu_sim_enabled = False
+        _sim_steps_per_control = 10
+        scene = SimpleNamespace(step=lambda: None)
+        count = 0
+
+        def _before_control_step(self): pass
+        def _before_simulation_step(self): pass
+        def _after_simulation_step(self): pass
+
+        def _after_control_step(self):
+            self.count += 1
+
+    env = Scene()
+    ticks = []
+    clock = Clock(dict(physics_hz=500, control_hz=50, camera_hz=camera_hz, mode="step"),
+                  lambda tick: ticks.append((tick, env.count)))
+    with ms.clock_hooks(env, clock):
+        for _ in range(10):
+            BaseEnv._step_action(env, None)
+    assert ticks == expected and clock.ticks == 100
+    assert not {k for k in vars(env) if k.startswith(("_before", "_after"))}
+
+
+def test_multiarm_opt_in_still_unflattens_dict():
+    gym = pytest.importorskip("gymnasium")
+    space = gym.spaces.Dict({k: gym.spaces.Box(-1., 1., (1,)) for k in ("left", "right")})
+
+    def step(action):
+        assert action["left"].item() == .5 and action["right"].item() == -.5
+        return None, None, np.array(False), np.array(True), {}
+
+    env = SimpleNamespace(starvla_fixed_horizon=True, single_action_space=space, step=step,
+                          _step_action=lambda a: pytest.fail("多臂不应绕过正常 step"))
+    assert ms.step(env, np.array([.5, -.5]), {"stop_on_done": False}).truncated
+
+
+def test_rerender_can_change_views_but_not_physics():
+    old = dict(robot_type="external", actual_control="position", action_names=["a"], state_names=["q"],
+               control_hz=20, physics_hz=100, cameras={"front": "base", "wrist": "hand"},
+               controller_classes={"arm": "example.Controller"})
+    for views in ({"side": "base"}, {"wrist": "hand", "front": "base"}):
+        new = dict(old, cameras=views)
+        ms.check_interface(old, new, replay=True)
+        with pytest.raises(ValueError, match="相机|cameras"):
+            ms.check_interface(old, new)
+        for key, value in (("actual_control", "delta"), ("action_names", ["b"]), ("state_names", ["x"]),
+                           ("control_hz", 50), ("physics_hz", 200), ("controller_classes", {})):
+            with pytest.raises(ValueError, match=key):
+                ms.check_interface(old, dict(new, **{key: value}), replay=True)

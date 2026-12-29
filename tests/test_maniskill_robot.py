@@ -474,8 +474,10 @@ def test_lerobot_target_columns_and_anchor(column):
     commands = list(r.arm) + ["grip"]
     meta = dict(robot_type=r.uid, actual_control=spec["controller"], control_hz=50, robot_spec=spec,
                 state_names=names, action_names=commands)
-    features = {"observation.state": {"names": names}, "action": {"names": commands},
-                "observation.current_state": {"names": None}, "observation.camera_state": {"names": None}}
+    features = {"observation."+k: dict(dtype="float32", shape=[len(names)], names=None)
+                for k in ("state", "current_state", "camera_state")}
+    features["observation.state"]["names"] = names
+    features["action"] = dict(dtype="float32", shape=[len(commands)], names=commands)
     data = SimpleNamespace(meta=SimpleNamespace(info=dict(robot_type=r.uid), features=features))
     d = dict(fps=50, simulation=meta, action=dict(space="joint"))
     cfg = omega.create(dict(framework={}, datasets=dict(vla_data=d)))
@@ -584,8 +586,9 @@ def test_training_and_deployment_reject_misordered_layout(field):
     meta = dict(robot_type=r.uid, actual_control=mode, control_hz=50, robot_spec=describe(r, mode, 50, BASE),
                 state_names=names, action_names=commands, cameras={"front": "base_camera"},
                 controller_classes={"arm": "joint", "gripper": "mimic"})
-    features = {"observation."+k: dict(names=names.copy()) for k in ("state", "current_state", "camera_state")}
-    features["action"] = dict(names=commands.copy())
+    features = {"observation."+k: dict(dtype="float32", shape=[len(names)], names=names.copy())
+                for k in ("state", "current_state", "camera_state")}
+    features["action"] = dict(dtype="float32", shape=[len(commands)], names=commands.copy())
     data = SimpleNamespace(meta=SimpleNamespace(info=dict(robot_type=r.uid), features=features))
     d = dict(fps=50, simulation=meta, action=dict(space="joint", representation="relative"),
              alignment="aligned" if field == "camera_state" else "latest")
@@ -603,7 +606,7 @@ def test_training_and_deployment_reject_misordered_layout(field):
     elif field == "target":
         fields = list(r.arm)+["gripper"]
         fields[:2] = fields[1::-1]
-        features["controller.target"] = {"names": fields}
+        features["controller.target"] = dict(dtype="float32", shape=[len(fields)], names=fields)
         columns["controller.target"] = a.copy()
     elif field == "controller_classes":
         trained.simulation.controller_classes.arm = "different"
@@ -680,3 +683,94 @@ def test_native_checkpoint_inherits_only_recorded_guard(tmp_path, monkeypatch):
                 assert guard.rejected
             else:
                 assert guard is None
+
+
+@pytest.mark.parametrize("fault", ["valid", "action", "current_state", "camera_state", "state",
+                                   "missing_control", "empty_controller", "missing_names", "freq",
+                                   "robot", "dimension", "dtype", "qpos_order", "qpos_valid",
+                                   "control_order", "control_missing_arm", "control_mismatch",
+                                   "duplicate_labels", "image_layout", "payload_shape"])
+def test_act_validates_native_dataset_without_kinematic_spec(tmp_path, monkeypatch, fault):
+    """从真实的训练入口构造小型外接本体或双臂数据，不能从维度猜测列语义。"""
+    from omegaconf import OmegaConf
+    from examples.simBenchmarks.ManiSkill import train
+    lerobot = pytest.importorskip("lerobot.datasets.lerobot_dataset")
+
+    qpos = fault.startswith("qpos")
+    ctrl = "position" if qpos else {"arm-0": "position", "arm-1": "position"}
+    state, actions = ["q1", "q2"], ["left", "right"]
+    spec = dict(robot_type="arm" if qpos else "arm+arm", actual_control=ctrl, qdim=2, control_hz=20,
+                state_names=state, action_names=actions, cameras={"front": "base_camera"},
+                controller_classes={"arm": "test.Controller"})
+    if qpos:
+        spec.update(observation="qpos", native_cameras=["base_camera"])
+
+    def vector(labels):
+        return dict(dtype="float32", shape=[2], names=list(labels))
+
+    view = "base_camera" if qpos else "front"
+    features = {"action": vector(["action_0", "action_1"] if qpos else actions),
+                "observation.state": vector(["joint_0", "joint_1"] if qpos else state),
+                "observation.images."+view: dict(dtype="video", shape=[4, 4, 3])}
+    if not qpos:
+        for name in ("current_state", "camera_state"):
+            features["observation."+name] = vector(state)
+    meta = SimpleNamespace(info=dict(robot_type=spec["robot_type"]), fps=20, features=features,
+                           episodes=[dict(dataset_from_index=i, dataset_to_index=i+2) for i in (0, 2)])
+
+    if fault in ("state", "action", "current_state", "camera_state", "qpos_order"):
+        key = "action" if fault in ("action", "qpos_order") else "observation."+fault
+        features[key]["names"].reverse()
+    elif fault == "missing_control":
+        del spec["actual_control"]
+    elif fault == "empty_controller":
+        ctrl["arm-0"] = ""
+    elif fault == "control_order":
+        spec["actual_control"] = {"arm-0": "position", "other-1": "position"}
+    elif fault == "control_missing_arm":
+        del ctrl["arm-0"]
+    elif fault == "control_mismatch":
+        spec["control"] = ["position", "velocity"]
+    elif fault == "duplicate_labels":
+        spec["action_names"] = features["action"]["names"] = ["same", "same"]
+    elif fault == "image_layout":
+        spec["cameras"] = {"side": "base_camera"}
+    elif fault == "missing_names":
+        for key in ("current_state", "camera_state"):
+            features["observation."+key]["names"] = None
+    elif fault == "freq":
+        meta.fps = 50
+    elif fault == "robot":
+        meta.info["robot_type"] = "other"
+    elif fault == "dimension":
+        features["action"]["shape"] = [3]
+    elif fault == "dtype":
+        features["observation.state"]["dtype"] = "uint8"
+
+    class Data:
+        def __len__(self):
+            return 4
+
+    data = Data()
+    data.meta = meta
+    columns = {key: np.zeros((4, 2), np.float32) for key in features}
+    columns["episode_index"] = np.array([0, 0, 1, 1])
+    if fault == "payload_shape":
+        columns["action"] = np.zeros((4, 3), np.float32)
+
+    class Table:
+        def __getitem__(self, key):
+            return columns
+
+    data.hf_dataset = SimpleNamespace(select_columns=lambda keys: SimpleNamespace(with_format=lambda fmt: Table()))
+    monkeypatch.setattr(lerobot, "LeRobotDataset", lambda **kw: data)
+    monkeypatch.setattr(train, "read_view", lambda *a: np.zeros((4, 4, 4, 3), np.uint8))
+    (tmp_path/"meta").mkdir()
+    (tmp_path/"meta/starvla.json").write_text(json.dumps(spec))
+    cfg = OmegaConf.create(dict(seed=1, framework=dict(chunk_size=2),
+                                datasets=dict(vla_data=dict(alignment="latest", validation_fraction=.5))))
+    if fault in ("valid", "qpos_valid"):
+        assert len(train.Demonstrations(tmp_path, cfg)) == 4
+    else:
+        with pytest.raises(ValueError):
+            train.Demonstrations(tmp_path, cfg)

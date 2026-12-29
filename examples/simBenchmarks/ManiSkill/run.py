@@ -96,8 +96,9 @@ def prepare(args, parser, raw):
         parser.error("回放、模型评测、筛选和检查请分开执行")
     if (args.record or args.collect) and (args.select_from or args.inspect):
         parser.error("采集与权重筛选或环境检查不能同时执行")
-    if args.checkpoint and args.policy is not None:
-        parser.error("请用 --checkpoint 或 --policy 指定唯一的执行策略")
+    expert_options = ("per_cell", "attempts", "teleop_port", "teleop_input")
+    if (args.checkpoint or args.select_from) and any(k in overrides for k in ("policy", *expert_options)):
+        parser.error("权重评测或筛选不能同时指定 --policy 或专家专用参数")
     if args.replay and args.record:
         parser.error("回放会自动保存必要的派生轨迹，无需 --record")
     if args.episode_index < 0 or (args.attempts is not None and args.attempts < 1):
@@ -136,8 +137,8 @@ def prepare(args, parser, raw):
     if args.checkpoint or args.select_from:
         # 权重评测不使用 YAML 中的脚本专家，候选权重由筛选器逐个记录。
         cfg.update(policy="act_checkpoint")
-        cfg.pop("checkpoint", None)
-        cfg.pop("select_from", None)
+        for key in ("checkpoint", "select_from", *expert_options):
+            cfg.pop(key, None)
         if args.checkpoint:
             cfg["checkpoint"] = str(args.checkpoint)
         else:
