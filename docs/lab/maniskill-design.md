@@ -1,6 +1,6 @@
 # ManiSkill 技术债与验收清单
 
-**共 9 项技术债，分为 42 个验收子项。截至 Phase 3 已通过 22 个子项，19 个待验收，另有 1 个持续执行。** 这里记录后续要做的工作。已有成果和实验指标见[仿真回归](experiments/maniskill-simulation.md)和[Panda ACT](experiments/maniskill-panda-act.md)。具体命令见[操作手册](../../examples/simBenchmarks/ManiSkill/README.md)。
+**共 9 项技术债，分为 42 个验收子项。截至 Phase 3.1 已通过 22 个子项，19 个待验收，另有 1 个持续执行。** 这里记录后续要做的工作。已有成果和实验指标见[仿真回归](experiments/maniskill-simulation.md)和[Panda ACT](experiments/maniskill-panda-act.md)。具体命令见[操作手册](../../examples/simBenchmarks/ManiSkill/README.md)。
 
 已保存基线，验证 Franka Panda 和 PiPER X 的动作与运动学，完成仿真接口、独立渲染、ACT 专项逻辑和基础异步调度的整改。P0 先固定基线和接口，P1 再验证扩展与可比性，P2 开展新算法和规模化实验。这是工作顺序建议，编号沿用最初审查顺序。每条只在一处勾选，跨项依赖按编号引用。
 
@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | [D01](#d01) | 仿真公共层与 ManiSkill 耦合 | 环境接口、快照和插件 | [四项已复核](experiments/maniskill-simulation.md#phase-21-复核) |
 | [D02](#d02) | 动作语义和运动学依赖 Panda | 两本体、四种表示和原生增量 | [八项已复核](experiments/maniskill-simulation.md#phase-11-复核) |
-| [D03](#d03) | 实时调度算法与运行器耦合 | 时钟、动作队列和推理线程 | [五项通过](experiments/maniskill-simulation.md#phase-3-实时时钟与异步执行)，D03.6 待 Phase 5 |
+| [D03](#d03) | 实时调度算法与运行器耦合 | 时钟、动作队列和推理线程 | [五项通过](experiments/maniskill-simulation.md#phase-3-实时时钟与异步执行)，[单步复核](experiments/maniskill-simulation.md#phase-31-单步策略执行窗口)完成，D03.6 待 Phase 5 |
 | [D04](#d04) | 训练入口依赖 ACT 和小数据集 | 数据、模型、训练接口 | 有基线，待通用化 |
 | [D05](#d05) | 历史实验逻辑进入公共策略 | 首帧红色参照、时间编码 | [三项通过，补查 D05.3](experiments/maniskill-simulation.md#phase-21-复核) |
 | [D06](#d06) | 配置与运行参数复杂 | 命令、配置覆盖和依赖 | 待整理 |
@@ -105,14 +105,14 @@ Phase 1 在 [robot](../../starVLA/simulation/robot/) 中分开本体、离线运
 
 | 量 | 取值来源 | 已验证边界 |
 | --- | --- | --- |
-| H | 策略声明或 ACT 的 `framework.chunk_size` | 旧 ACT 实测 24，合成策略与接口覆盖 10、24、50。按权重读取，禁止按模型名称猜测 |
+| H | 策略声明或 ACT 的 `framework.chunk_size` | 旧 ACT 实测 24，合成策略与接口覆盖 1、2、10、24、50。按权重读取，禁止按模型名称猜测 |
 | action_hz | 策略声明或训练数据 fps | 低频绝对目标保持到下一采样点，每次控制按实测状态执行。覆盖 H / action_hz 秒。拒绝重复增量和高于控制频率的动作 |
 | control_hz | Panda 默认 50 Hz | 单独改频时保持原时长并向上取整，显式步数优先。原生时限与执行预算分别记录 |
 | inference_hz | 显式 Hz，或沿用默认 refresh=6 | 按绝对控制步排期，繁忙跳过，最多一个在途请求。与显式 refresh 互斥。发起、完成、被接收与实际采用分开统计 |
 | camera_hz | Panda 默认 20 Hz | 不超过控制频率。繁忙跳帧与过期动作分别统计 |
 | physics_hz | 任务或轨迹，Panda 默认 500 Hz | 必须是控制频率的整数倍，500/30 无效。墙钟晚到时补齐物理步 |
 
-- [x] **D03.1 · P0** 让执行器从策略取得 H、动作间隔及输出布局，覆盖 H=10、24、50 和错误形状。频率不同须明确插值、保持或拒绝。测试 10 Hz 的 50 个动作在 50 Hz 控制下仍覆盖原来的 5 秒，禁止把 Delta 重复五次。先用已知轨迹测位移、旋转、夹爪事件和时长，单独报告真实模型覆盖范围。
+- [x] **D03.1 · P0** 让执行器从策略取得 H、动作间隔及输出布局，覆盖 H=1、2、10、24、50 和错误形状。默认异步须拒绝同频单步，保留同步单步与有效的低频绝对目标。频率不同须明确插值、保持或拒绝。测试 10 Hz 的 50 个动作在 50 Hz 控制下仍覆盖原来的 5 秒，禁止把 Delta 重复五次。先用已知轨迹测位移、旋转、夹爪事件和时长，单独报告真实模型覆盖范围。
 - [x] **D03.2 · P0** 将请求周期与块长解耦。测试 50/5 和不能整除的 50/7，按绝对期限验证长时间无累积漂移。对 5 Hz 请求加 300 ms 推理耗时，记录错过的请求、跳过或合并策略和队列上界。单请求在途时完成率不可能维持 5 Hz。
 - [x] **D03.3 · P0** 分离推理工作线程、请求调度、带时戳的动作缓冲、保持策略和计时统计。相同输入下逐步比对旧行为。步进等待推理且不推进物理，实时同步清空旧队列并从新块首步执行，实时异步保留旧动作并跳过过期前缀。固定第 0 步发起、第 3 步接收且两种动作频率相同时，同步取 A0，异步取 A3。
 - [x] **D03.4 · P0** 验证首次无动作、部分过期、整块过期、跨块替换、推理异常、停止和重置。逐步增量归零、绝对目标与夹爪按布局保持。检查实际执行的动作来源、首个生效步、保持步数、队列清空和迟到结果不会污染下一回合。
@@ -228,7 +228,7 @@ STARVLA_TEST_PHYSICS=1 STARVLA_TEST_PLANNER=1 python -m pytest -q tests/test_man
 
 - [后端与插件](../../tests/test_maniskill_backend.py)覆盖外部插件、跨进程回放和主场景与副本的双视角对照。见 [Phase 2 记录](experiments/maniskill-simulation.md#phase-2-仿真接口与独立渲染)，下表 D01、D05 的证据以该节的归档目录为根。
 - [动作与运动学](../../tests/test_maniskill_robot.py)包含 `test_control_matrix`、`test_native_controller_target`、`test_fk_ik_offline_guards`、`test_relative_frames_and_delayed_replacement` 和 `test_lerobot_target_columns_and_anchor`。日志根目录与复查步骤见 [Phase 1 记录](experiments/maniskill-simulation.md#phase-1-动作与运动学)。
-- [调度与动作采样](../../tests/test_maniskill_scheduling.py)覆盖旧刷新行为、请求期限、跳步、等待、繁忙、过期与重置。物理跟踪见 `test_physics_tracking_matches_expanded_targets`。下表 D03 的归档目录见 [Phase 3 记录](experiments/maniskill-simulation.md#phase-3-实时时钟与异步执行)。
+- [调度与动作采样](../../tests/test_maniskill_scheduling.py)覆盖旧刷新行为、请求期限、跳步、等待、繁忙、过期与重置。物理跟踪见 `test_physics_tracking_matches_expanded_targets`。下表 D03 的归档目录见 [Phase 3 记录](experiments/maniskill-simulation.md#phase-3-实时时钟与异步执行)。[Phase 3.1](experiments/maniskill-simulation.md#phase-31-单步策略执行窗口)补充 D03.1 和 D03.4 的单步边界，覆盖[入口校验](../../tests/test_maniskill_integration.py)与[单步语义](../../examples/simBenchmarks/ManiSkill/README.md#单步策略的执行窗口)。
 - [时钟与队列](../../tests/test_maniskill_runtime.py)可从 `test_stale_prefix_is_skipped_and_future_replaced`、`test_camera_state_stays_aligned_during_delayed_delivery_and_drops` 和 `test_timing_uses_first_application_and_excludes_unused_chunks` 开始。
 - [本体与集成](../../tests/test_maniskill_integration.py)可从 `test_piper_x_vertical_ik_against_urdf`、`test_relative_tcp_chunk_anchor_and_legacy_modes` 和 `test_mode_identical_physics_for_same_actions` 开始。
 - [录制与重放](../../tests/test_maniskill_trajectories.py)可从 `test_official_motionplan_replay_and_dataset`、`test_dual_arm_actions_roundtrip` 和 `test_merge_rejects_duplicates_and_conflicting_configuration` 开始。
