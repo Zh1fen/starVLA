@@ -221,7 +221,7 @@ def test_native_controller_is_preserved_in_all_modes(monkeypatch):
         cfg = resolve_config({}, {"mode": mode})
         assert tasks.make(cfg).agent.controller is controller
         assert tasks.make(cfg, camera=True).agent.controller is controller
-    assert len(calls) == 3 and all(not action.any() for action in calls)
+    assert not calls  # 建场景时不能通过 set_action 改写驱动目标。
 
 
 @pytest.mark.skipif(os.getenv("STARVLA_TEST_PHYSICS") != "1", reason="需要 ManiSkill 和仿真机")

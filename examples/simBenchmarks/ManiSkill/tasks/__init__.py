@@ -1,8 +1,6 @@
 """内置任务和桌面本体适配。主进程和独立渲染进程共用 make。"""
 import sys
 
-import torch
-
 from starVLA.simulation.maniskill import PICK, build
 
 from ..experts import official, panda, piper_x, teleop  # 注册整回合专家
@@ -22,12 +20,7 @@ def make(cfg, camera=False):
         return build(cfg, camera)
     options = dict(cfg, env_id=PICK)
     options["env_kwargs"] = {"reward_mode": "sparse", **cfg.get("env_kwargs", {})}
-    env = build(options, camera)
-    # 三种时钟模式都保留任务原生控制器。只预热逆解，不推进物理。
-    if not camera and cfg["control"] == "pd_ee_delta_pose":
-        zeros = torch.zeros((1, *env.single_action_space.shape), device=env.device)
-        env.agent.set_action(zeros)
-    return env
+    return build(options, camera)
 
 
 PIPER_X_PRESET = {

@@ -212,6 +212,16 @@ def _guard_solver(env, guard):
         yield
 
 
+def _warmup_ik(arm):
+    """在控制计时之前加载原生逆解路径。只查询当前位姿，不写入任何驱动目标。"""
+    pose = arm.ee_pose_at_base
+    result = arm.kinematics.compute_ik(
+        pose=pose, q0=arm.articulation.get_qpos().clone(), is_delta_pose=False,
+        current_pose=pose, solver_config=arm.config.delta_solver_config,
+    )
+    return result is not None and bool(np.isfinite(_array(result)).all())
+
+
 def configure(env, cfg):
     """从环境推断数据格式。只写入可序列化字段，不把仿真实例传到渲染进程。"""
     import gymnasium as gym
@@ -260,10 +270,13 @@ def configure(env, cfg):
                controller_classes={k: f"{type(c).__module__}.{type(c).__qualname__}"
                                    for k, c in _controllers(env)})
     cfg.pop("robot_spec", None)
+    cfg.pop("ik_warmup_ok", None)
     if len(arms) == 1:
         spec = _robot_spec(arms[0], cfg["control_hz"])
         if spec is not None:
             cfg["robot_spec"] = spec
+            if spec["space"] == "eef":
+                cfg["ik_warmup_ok"] = _warmup_ik(arms[0].controller.controllers["arm"])
     if len(qnames+tcp) != state(env).size:
         raise ValueError("本体状态维度与关节、末端配置不符")
     if not cfg.get("instruction"):

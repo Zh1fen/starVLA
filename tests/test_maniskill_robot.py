@@ -243,6 +243,32 @@ def test_fk_ik_offline_guards(uid):
     assert ((r.limits[:, 0] <= retry.q) & (retry.q <= r.limits[:, 1])).all()
 
 
+def test_ik_warmup_only_queries_native_solver():
+    torch = pytest.importorskip("torch")
+    from starVLA.simulation.maniskill.environment import _warmup_ik
+
+    pose = object()
+    measured = torch.arange(8, dtype=torch.float32).reshape(1, -1)
+    calls = []
+
+    def solve(*, pose, q0, is_delta_pose, current_pose, solver_config):
+        calls.append((pose, current_pose, is_delta_pose, solver_config))
+        torch.testing.assert_close(q0, measured)
+        q0.zero_()  # 即使第三方求解器修改工作向量，也不能改实测关节。
+        return torch.zeros((1, 6))
+
+    arm = SimpleNamespace(ee_pose_at_base=pose, articulation=SimpleNamespace(get_qpos=lambda: measured),
+                          kinematics=SimpleNamespace(compute_ik=solve),
+                          config=SimpleNamespace(delta_solver_config={"type": "test"}))
+    assert _warmup_ik(arm) is True
+    assert calls == [(pose, pose, False, {"type": "test"})]
+    assert measured[0, -1] == 7
+    arm.kinematics.compute_ik = lambda **kwargs: None
+    assert _warmup_ik(arm) is False
+    arm.kinematics.compute_ik = lambda **kwargs: torch.tensor([[float("nan")]])
+    assert _warmup_ik(arm) is False
+
+
 def test_native_solver_guard_is_scoped(monkeypatch):
     torch = pytest.importorskip("torch")
     r = robot("piper_x")
@@ -907,7 +933,16 @@ def test_physics_tracking_matches_expanded_targets(name, space):
     raw.pop("horizon", None)
     cfg = resolve_config(raw, dict(mode="step", control=fmt.controller, inference_hz=.2, steps=250))
     with closing(tasks.make(cfg)) as env:
+        before = env.get_state().clone()
+        elapsed = env.elapsed_steps.clone()
+        cfg["ik_warmup_ok"] = False  # 不得沿用归档的预热结果。
         ms.configure(env, cfg)
+        if space == "eef":
+            assert cfg["ik_warmup_ok"] is True
+        else:
+            assert "ik_warmup_ok" not in cfg
+        np.testing.assert_array_equal(env.get_state().numpy(), before.numpy())
+        np.testing.assert_array_equal(env.elapsed_steps.numpy(), elapsed.numpy())
         adapter = ms.Environment(env, cfg)
         adapter.reset(173)
         codec = ActionCodec(cfg["robot_spec"], fmt)
