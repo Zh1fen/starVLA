@@ -18,9 +18,9 @@ def run_episode(env: SimulationEnv, camera, cfg, policy, seed, warmup=False, *, 
     if alignment not in ("latest", "aligned"):
         raise ValueError(f"未知观测对齐方式 {alignment}")
     reset = dict(seed=seed, options=cfg.get("reset_options"))
-    initial = camera.reset(env, reset)
     frames, controls = [], []
     with closing(Actions(policy, cfg, env.action_layout(), scheduler_factory=scheduler_factory)) as actions:
+        initial = camera.reset(env, reset)
         # 只有声明了无副作用预热接口的模型才预热，避免消耗脚本的第一步。
         if warmup and getattr(policy, "supports_warmup", False):
             obs = dict(initial, step=0, state=env.observe())

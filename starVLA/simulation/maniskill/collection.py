@@ -76,6 +76,15 @@ def _report(out, cfg, results, stats, trace, frames):
     print(json.dumps(stats), flush=True)
 
 
+def _checked_spec(controller, cfg, scheduler_factory):
+    """在打开相机、录制器或数据集前，以策略声明核对实际执行窗口。"""
+    spec = ActionSpec.resolve(controller, cfg, len(cfg["action_names"]))
+    validate = getattr(scheduler_factory, "validate_window", None)
+    if validate is not None:
+        validate(cfg, spec.horizon, spec.action_hz)
+    return spec
+
+
 def run_series(cfg, make, out, *, source=None, record=False, dataset=None, checkpoint=None,
                scheduler_factory=Scheduler):
     """评测、在线采集和离线回放共用同一时钟及渲染器。HDF5 写入不占用实时控制周期。"""
@@ -90,15 +99,6 @@ def run_series(cfg, make, out, *, source=None, record=False, dataset=None, check
         policy = load_policy(checkpoint, cfg) if checkpoint else None
         raw = stack.enter_context(source.open()) if source else None
         recording = add = None
-        if not source and (record or dataset is not None):
-            # 在线策略的动作与图像按实际时刻入库。另在独立物理重放时保存原生轨迹。
-            if checkpoint:
-                recording = native_recorder(env, out, kind="policy", description=f"ACT {checkpoint}")
-            else:
-                recording = native_recorder(env, out, description=f"{cfg['policy']} action replay")
-            owner.pop_all()
-            stack.callback(recording.close)
-        camera = stack.enter_context(closing(Camera(partial(Replica, make), cfg)))
         for i in range(cfg["episodes"]):
             settings = cfg.copy()
             seed = cfg["seed"] + i
@@ -117,13 +117,21 @@ def run_series(cfg, make, out, *, source=None, record=False, dataset=None, check
                     settings["steps"] = max(cfg["steps"], len(controller.plan) + 10)
             # 插件可以在场景重置后才确定动作布局。创建数据集前必须取得实际策略声明。
             if i == 0:
-                spec = ActionSpec.resolve(controller, cfg, len(cfg["action_names"]))
+                spec = _checked_spec(controller, cfg, scheduler_factory)
                 origin = "checkpoint" if checkpoint else "policy" if hasattr(controller, "action_spec") else None
                 spec.bind(cfg, origin)
                 settings.update({key: cfg[key] for key in ("horizon", "action_hz", "action_spec", "timing_sources")})
                 (out/"config.json").write_text(json.dumps(
                     dict(cfg, checkpoint=checkpoint, dataset=dataset, replay=source.path if source else None),
                     default=str, indent=2))
+                if not source and (record or dataset is not None):
+                    # 关闭录制器时由 RecordEpisode 关闭底层环境。
+                    kind = "policy" if checkpoint else "scripted"
+                    desc = f"ACT {checkpoint}" if checkpoint else f"{cfg['policy']} action replay"
+                    recording = native_recorder(env, out, kind=kind, description=desc)
+                    owner.pop_all()
+                    stack.callback(recording.close)
+                camera = stack.enter_context(closing(Camera(partial(Replica, make), cfg)))
                 add = stack.enter_context(recorder.dataset_writer(dataset, cfg))
             if recording or source:
                 ms.check_base(env, cfg)
@@ -225,11 +233,14 @@ def select_checkpoint(root, out, cfg, make, *, scheduler_factory=Scheduler):
         env = stack.enter_context(closing(make(cfg)))
         ms.configure(env, cfg)
         (out/"config.json").write_text(json.dumps(cfg, indent=2))
-        camera = stack.enter_context(closing(Camera(partial(Replica, make), cfg)))
+        camera = None
         for step, checkpoint in sorted(candidates.items()):
             # 每个候选单独保存权重路径和加载时恢复的 IK 保护版本。
             settings = dict(cfg, checkpoint=str(checkpoint))
             policy = load_policy(checkpoint, settings)
+            _checked_spec(policy, settings, scheduler_factory)
+            if camera is None:
+                camera = stack.enter_context(closing(Camera(partial(Replica, make), cfg)))
             sub = out/f"step_{step}"
             sub.mkdir()
             (sub/"config.json").write_text(json.dumps(settings, indent=2))

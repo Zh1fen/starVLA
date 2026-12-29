@@ -20,7 +20,7 @@ def predict(obs):
     return np.array([[.1*(i+1), .7 if i < 3 else -.7] for i in range(6)], np.float32)
 
 
-def delayed(monkeypatch, cfg, delays, steps):
+def delayed(monkeypatch, cfg, delays, steps, *, policy=predict, absolute=False):
     work, requested, rows = [], [], []
 
     def submit(self, fn, obs):
@@ -35,7 +35,7 @@ def delayed(monkeypatch, cfg, delays, steps):
         future.set_result(fn(obs))
 
     monkeypatch.setattr(ThreadPoolExecutor, "submit", submit)
-    with closing(Actions(predict, cfg, layout())) as actions:
+    with closing(Actions(policy, cfg, layout(absolute))) as actions:
         for k in range(steps):
             if work and work[0][0] <= k:
                 complete()
@@ -134,6 +134,82 @@ def test_policy_declares_duration_and_dimension(horizon):
     np.testing.assert_allclose([a for a, _ in rows[:-1]], np.repeat(block, 5, axis=0))
     assert rows[-2][1] == 0 and rows[-1][1] == -1
     np.testing.assert_array_equal(rows[-1][0], rows[-2][0])
+
+
+@pytest.mark.parametrize("timing", [dict(refresh=1), dict(inference_hz=5)])
+def test_unreachable_single_action_rejected_before_worker(timing, monkeypatch):
+    from starVLA.simulation import runtime
+    from starVLA.simulation.scheduling import ActionSpec, Scheduler, validate_rates
+
+    cfg = config("realtime_async", horizon=1, physics_hz=500, camera_hz=20, **timing)
+    error = "horizon=1.*realtime_sync"
+    with pytest.raises(ValueError, match=error):
+        validate_rates(cfg)
+
+    class CustomRequests(Scheduler):
+        def request(self, k, busy):
+            return not busy
+
+    def policy(obs):
+        pytest.fail("无执行窗口时不能调用策略")
+
+    # 配置默认值会被策略实际声明覆盖。只改请求时刻的插件也要遵守相同的过期规则。
+    policy.action_spec = ActionSpec(1, 50, 2)
+    cfg.update(horizon=24, timing_sources={"horizon": "default"})
+    monkeypatch.setattr(runtime, "InferenceWorker", lambda: pytest.fail("不应创建推理线程"))
+    for factory in (Scheduler, CustomRequests):
+        with pytest.raises(ValueError, match=error):
+            Actions(policy, cfg, layout(), scheduler_factory=factory)
+
+
+@pytest.mark.parametrize("mode, horizon, hz, delay, expected", [
+    ("step",           1, 50, 0, [0, -1, -1, -1]),
+    ("realtime_sync",  1, 50, 2, [-1, -1, 0, -1]),
+    ("realtime_async", 1, 25, 1, [-1, 0, -1, -1]),
+    ("realtime_async", 1, 25, 2, [-1, -1, -1, -1]),
+    ("realtime_async", 1, 20, 2, [-1, -1, 0, -1]),
+    ("realtime_async", 2, 50, 1, [-1, 0, -1, -1]),
+])
+def test_single_action_window(monkeypatch, mode, horizon, hz, delay, expected):
+    from starVLA.simulation.scheduling import ActionSpec
+
+    def policy(obs):
+        return predict(obs)[:horizon]
+
+    policy.action_spec = ActionSpec(horizon, hz, 2)
+    cfg = config(mode, inference_hz=5)
+    rows, _, actions = delayed(monkeypatch, cfg, [delay], 4, policy=policy, absolute=hz < 50)
+    np.testing.assert_array_equal(rows[:, 0], expected)
+    event, = actions.events
+    expired = delay*hz//50 if mode == "realtime_async" else 0
+    assert event["expired"] == expired
+    if 0 in expected:
+        k = expected.index(0)
+        np.testing.assert_allclose(rows[k, 1:], predict({})[expired])
+        # 目标过期后只保持绝对量。单步增量在下一步必须归零。
+        assert rows[k+1, 1] == (rows[k, 1] if hz < 50 else 0.)
+        assert rows[k+1, 2] == rows[k, 2]
+
+
+def test_single_action_scheduler_can_define_a_different_origin():
+    from starVLA.simulation.scheduling import Scheduler
+
+    class OnReceipt(Scheduler):
+        @staticmethod
+        def validate_window(cfg, horizon, action_hz):
+            assert horizon == 1 and action_hz == cfg["control_hz"]
+
+        def accept(self, source, chunk, k):
+            expired = self.buffer.replace(chunk, source, k, k)
+            return dict(origin=k, expired=expired)
+
+    cfg = config("realtime_async", horizon=1, inference_hz=5)
+    with closing(Actions(lambda obs: predict(obs)[:1], cfg, layout(), scheduler_factory=OnReceipt)) as actions:
+        assert actions.get(dict(step=0))[1] == -1
+        actions.pending.result(timeout=2)
+        assert actions.get(dict(step=1))[1] == 0
+        assert actions.events[0]["origin"] == 1 and actions.action_index == 0
+        assert actions.get(dict(step=2))[1] == -1
 
 
 def test_delta_is_never_repeated():

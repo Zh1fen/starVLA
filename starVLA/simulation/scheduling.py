@@ -12,7 +12,8 @@ def positive_int(name, value):
     return value
 
 
-def validate_rates(cfg):
+def validate_rates(cfg, *, check_window=True):
+    """尚未取得策略布局时只校验时钟。外接调度器自行校验执行窗口。"""
     control = positive_int("control_hz", cfg["control_hz"])
     physics = positive_int("physics_hz", cfg["physics_hz"])
     camera = positive_int("camera_hz", cfg["camera_hz"])
@@ -23,6 +24,8 @@ def validate_rates(cfg):
     if "horizon" in cfg:
         positive_int("horizon", cfg["horizon"])
     request_rate(cfg, control)
+    if check_window and "horizon" in cfg and not cfg.get("scheduler"):
+        Scheduler.validate_window(cfg, cfg["horizon"], cfg.get("action_hz", control))
 
 
 def request_rate(cfg, control):
@@ -137,9 +140,20 @@ class ActionBuffer:
 class Scheduler:
     """默认单请求调度器。子类可重写发起、接收与取样规则，不接触渲染或模型线程。"""
 
+    @staticmethod
+    def validate_window(cfg, horizon, action_hz):
+        """默认异步从请求步计时，结果最早下一控制步可见。"""
+        if cfg.get("mode") == "realtime_async" and horizon == 1 and action_hz == cfg["control_hz"]:
+            raise ValueError(
+                f"realtime_async 下 horizon=1 且 action_hz=control_hz={action_hz}，"
+                "下一控制步收到结果时唯一动作已过期。请使用 --mode realtime_sync 或 --mode step，"
+                "或选择能预测多步的策略。调整推理频率无法延长动作有效期。"
+            )
+
     def __init__(self, cfg, spec):
         self.mode = cfg["mode"]
         self.control = positive_int("control_hz", cfg["control_hz"])
+        self.validate_window(cfg, spec.horizon, spec.action_hz)
         self.buffer = ActionBuffer(spec, self.control)
         self.rate = request_rate(cfg, self.control)
         self.refresh = cfg.get("refresh")

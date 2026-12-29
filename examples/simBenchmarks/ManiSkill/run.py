@@ -189,16 +189,18 @@ def prepare(args, parser, raw):
                 cfg.setdefault("env_kwargs", {}).setdefault("viewer_camera_configs", {"shader_pack": "minimal"})
     if cfg["mode"] not in {"step", "realtime_sync", "realtime_async"}:
         parser.error("未知执行模式")
+    scripted = cfg["policy"] in ("random", "hold", "pick", "push", "table")
     if not cfg.get("native_rates"):
         try:
-            validate_rates(cfg)
+            # 只有逐步脚本默认与控制同频。模型和插件的实际采样率可能要等加载后才能确定。
+            known = scripted or "action_hz" in cfg
+            validate_rates(cfg, check_window=known and not args.inspect)
         except ValueError as exc:
             parser.error(str(exc))
     if any(type(cfg[k]) is not int or cfg[k] <= 0 for k in ("episodes", "steps", "size")) or (
             type(cfg["delay_ms"]) is not int or cfg["delay_ms"] < 0):
         parser.error("分辨率、步数、回合数或延迟无效")
-    if cfg["policy"] in ("random", "hold", "pick", "push", "table") and (
-            cfg.get("action_hz", cfg["control_hz"]) != cfg["control_hz"]):
+    if scripted and cfg.get("action_hz", cfg["control_hz"]) != cfg["control_hz"]:
         parser.error("内置逐步脚本按控制周期生成动作，不能重解释 action_hz")
     if args.dataset_format == "maniskill" and (cfg["alignment"] != "latest" or args.camera_hz):
         parser.error("官方格式每个控制步一帧，只支持 latest。独立拍摄时钟请选择 StarVLA 格式")

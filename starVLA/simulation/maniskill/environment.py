@@ -240,7 +240,7 @@ def configure(env, cfg):
         raise ValueError("实际仿真频率或控制频率与配置不符")
     if "refresh" in cfg or "inference_hz" in cfg:
         from ..scheduling import validate_rates
-        validate_rates(cfg)
+        validate_rates(cfg, check_window=False)  # 策略可能在场景重置后才声明动作采样率。
     names, qnames, tcp = [], [], []
     arms = agents(env)
     for i, a in enumerate(arms):

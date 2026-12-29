@@ -821,6 +821,57 @@ def test_configuration_keeps_physical_budget_and_resolves_rates():
             run.prepare(parser.parse_args([]), parser, bad)
 
 
+def test_single_action_cli_preflight(tmp_path, capsys):
+    from examples.simBenchmarks.ManiSkill import run
+
+    out = tmp_path/"evaluation"
+    parser = run.build_parser()
+    with pytest.raises(SystemExit) as rejected:
+        run.main(["--horizon", "1", "--inference-hz", "5", "--output", str(out)])
+    assert rejected.value.code == 2 and "realtime_sync" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        run.prepare(parser.parse_args([]), parser, dict(horizon=1, mode="realtime_async"))
+    for args in (["--mode", "step"], ["--mode", "realtime_sync"], ["--inspect"],
+                 ["--checkpoint", "with-unknown-fps.pt"], ["--policy", "external"]):
+        cfg, _, _ = run.prepare(parser.parse_args(["--horizon", "1", *args]), parser, {})
+        assert cfg["horizon"] == 1
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("origin", ["plugin", "checkpoint", "select"])
+def test_single_action_rejected_before_recording(tmp_path, monkeypatch, origin):
+    from starVLA.simulation.maniskill import collection
+    from starVLA.simulation.scheduling import ActionSpec
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("策略声明无效时不应开启相机或录制")
+
+    # 模拟只能在重置场景后取得输出频率的插件。
+    policy = SimpleNamespace(action_spec=ActionSpec(1, 50, 2))
+    env = SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(ms, "configure", lambda env, cfg: None)
+    monkeypatch.setattr(ms, "Environment", lambda *_: SimpleNamespace(reset=lambda *_: None))
+    monkeypatch.setattr(ms, "controller_for", lambda *_: policy)
+    monkeypatch.setattr(collection, "load_policy", lambda *_: policy)
+    monkeypatch.setattr(collection, "Camera", unexpected)
+    monkeypatch.setattr(collection, "native_recorder", unexpected)
+    monkeypatch.setattr(collection.recorder, "dataset_writer", unexpected)
+    cfg = resolve_config({}, dict(policy="external", action_names=["x", "y"]))
+    out = tmp_path/"out"
+    out.mkdir()
+    if origin == "select":
+        (tmp_path/"validation.jsonl").write_text('{"step": 1, "val_l1": 0.1}')
+        (tmp_path/"best_loss.json").write_text('{"step": 1}')
+        with pytest.raises(ValueError, match="horizon=1"):
+            collection.select_checkpoint(tmp_path, out, cfg, lambda cfg: env)
+        assert not (out/"step_1").exists()
+        return
+    checkpoint = tmp_path/"model.pt" if origin == "checkpoint" else None
+    with pytest.raises(ValueError, match="horizon=1"):
+        collection.run_series(cfg, lambda cfg: env, out, dataset=tmp_path/"data", checkpoint=checkpoint)
+    assert not list(out.iterdir())
+
+
 def test_config_boundaries_and_replay_without_policy_clock(tmp_path):
     import json
     from examples.simBenchmarks.ManiSkill import run
