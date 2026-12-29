@@ -79,6 +79,36 @@ def test_request_deadlines(monkeypatch, rate):
     assert calls == [int(np.ceil(i*50/rate)) for i in range(int(100*rate))]
 
 
+def test_skipped_controls_never_catch_up_off_grid():
+    from starVLA.simulation.scheduling import ActionSpec, Scheduler
+
+    clock = Scheduler(config("realtime_async", inference_hz=7), ActionSpec(6, 50, 2))
+    # 50/7 Hz 的前几个时刻依次为 0、8、15、22、29、36。
+    assert clock.request(0, False)
+    assert not clock.request(9, False)
+    assert clock.next_request == 15
+    assert not clock.request(23, True)
+    assert not clock.request(29, True)
+    assert clock.request(36, False)
+    assert clock.missed == [
+        dict(step=8, slot=1, reason="skipped_control"),
+        dict(step=15, slot=2, reason="skipped_control"),
+        dict(step=22, slot=3, reason="skipped_control"),
+        dict(step=29, slot=4, reason="busy"),
+    ]
+
+
+def test_skipped_controls_evict_old_targets_without_losing_active_sample():
+    from starVLA.simulation.scheduling import ActionBuffer, ActionSpec
+
+    buf = ActionBuffer(ActionSpec(6, 10, 2), 50)
+    buf.replace(predict({}), source=0, origin=0, k=0)
+    assert buf.take(0)[2] == 0
+    assert buf.take(13)[2] == 2
+    assert list(buf.slots) == [10, 15, 20, 25]
+    assert buf.take(32) is None and not buf.slots
+
+
 def test_busy_inference_skips_without_backlog(monkeypatch):
     # 50 Hz 控制、5 Hz 请求，每次推理耗时 15 步（300 ms），过期块不能重放。
     rows, sent, actions = delayed(monkeypatch, config("realtime_async", inference_hz=5), [15], 60)

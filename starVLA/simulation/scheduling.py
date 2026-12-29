@@ -118,6 +118,12 @@ class ActionBuffer:
     def take(self, k):
         i = self.index(k)
         tick = self.tick(i)
+        # 外接执行器可能跳过若干步。键按起效顺序插入，当前仍有效的目标要保留。
+        while self.slots:
+            first = next(iter(self.slots))
+            if first >= tick:
+                break
+            del self.slots[first]
         item = self.slots.get(tick)
         if item is None:
             return None
@@ -149,10 +155,14 @@ class Scheduler:
             # 第 n 个请求在 ceil(n * control_hz / inference_hz) 发出。
             p, q = self.rate.numerator, self.rate.denominator
             slot = k*p//q
-            for skipped in range(self._slot, slot):
+            # 不能补发过去的请求。区别恰好到期与上一次期限已过的情况。
+            due = (slot*q+p-1)//p == k
+            for skipped in range(self._slot, slot if due else slot+1):
                 self.missed.append(dict(step=(skipped*q+p-1)//p, slot=skipped, reason="skipped_control"))
             self._slot = slot+1
             self.next_request = (self._slot*q+p-1)//p
+            if not due:
+                return False
             # 同步模式收到新块的当步必须先执行 A0，不能再次清空它。
             conflict = self.mode == "realtime_sync" and self._accepted == k
             if busy or conflict:
