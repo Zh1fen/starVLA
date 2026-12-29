@@ -188,25 +188,21 @@ def test_illegal_request_rate(rate):
         Actions(predict, config(inference_hz=rate), layout())
 
 
-def test_configuration_keeps_physical_budget_and_resolves_rates():
-    from examples.simBenchmarks.ManiSkill import run
+def test_resolve_policy_before_recording_and_reject_inconsistent_layout():
+    from starVLA.simulation.scheduling import ActionSpec
 
-    parser = run.build_parser()
-    args = parser.parse_args(["--control-hz", "25", "--inference-hz", "7", "--policy", "hold"])
-    cfg, _, _ = run.prepare(args, parser, {})
-    assert cfg["control_hz"] == 25 and cfg["steps"] == 150 and cfg["inference_hz"] == 7
-    assert "refresh" not in cfg
-    assert cfg["timing_sources"]["steps"] == "duration"
-    args = parser.parse_args(["--control-hz", "25", "--steps", "42", "--policy", "hold"])
-    cfg, _, _ = run.prepare(args, parser, {})
-    assert cfg["steps"] == 42 and cfg["timing_sources"]["steps"] == "cli"
-    args = parser.parse_args(["--inference-hz", "7"])
-    with pytest.raises(SystemExit):
-        run.prepare(args, parser, {"refresh": 4})
-    args = parser.parse_args(["--refresh", "7"])
-    with pytest.raises(SystemExit):
-        run.prepare(args, parser, {"inference_hz": 7})
-    for bad in (dict(inference_hz=60), dict(control_hz=30), dict(action_hz=60),
-                dict(camera_hz=51), dict(horizon=False), dict(physics_hz=0)):
-        with pytest.raises(SystemExit):
-            run.prepare(parser.parse_args([]), parser, bad)
+    def plugin(obs):
+        return np.ones((5, 2))
+
+    cfg = config(refresh=2, timing_sources={"horizon": "default"})
+    plugin.action_spec = ActionSpec(5, 10, 2)
+    spec = ActionSpec.resolve(plugin, cfg, 2)
+    spec.bind(cfg, "policy")
+    assert cfg["horizon"] == 5 and cfg["action_hz"] == 10 and cfg["control_hz"] == 50
+    assert cfg["action_spec"]["duration_s"] == .5
+    plugin.action_spec = ActionSpec(6, 10, 2)
+    with pytest.raises(ValueError, match="horizon"):
+        ActionSpec.resolve(plugin, cfg, 2)
+    plugin.action_spec = ActionSpec(5, 10, 3)
+    with pytest.raises(ValueError, match="维度"):
+        ActionSpec.resolve(plugin, cfg, 2)

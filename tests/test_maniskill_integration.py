@@ -795,3 +795,67 @@ def test_rerender_can_change_views_but_not_physics():
                            ("control_hz", 50), ("physics_hz", 200), ("controller_classes", {})):
             with pytest.raises(ValueError, match=key):
                 ms.check_interface(old, dict(new, **{key: value}), replay=True)
+
+
+def test_configuration_keeps_physical_budget_and_resolves_rates():
+    from examples.simBenchmarks.ManiSkill import run
+
+    parser = run.build_parser()
+    args = parser.parse_args(["--control-hz", "25", "--inference-hz", "7", "--policy", "hold"])
+    cfg, _, _ = run.prepare(args, parser, {})
+    assert cfg["control_hz"] == 25 and cfg["steps"] == 150 and cfg["inference_hz"] == 7
+    assert "refresh" not in cfg
+    assert cfg["timing_sources"]["steps"] == "duration"
+    args = parser.parse_args(["--control-hz", "25", "--steps", "42", "--policy", "hold"])
+    cfg, _, _ = run.prepare(args, parser, {})
+    assert cfg["steps"] == 42 and cfg["timing_sources"]["steps"] == "cli"
+    args = parser.parse_args(["--inference-hz", "7"])
+    with pytest.raises(SystemExit):
+        run.prepare(args, parser, {"refresh": 4})
+    args = parser.parse_args(["--refresh", "7"])
+    with pytest.raises(SystemExit):
+        run.prepare(args, parser, {"inference_hz": 7})
+    for bad in (dict(inference_hz=60), dict(control_hz=30), dict(action_hz=60),
+                dict(camera_hz=51), dict(horizon=False), dict(physics_hz=0)):
+        with pytest.raises(SystemExit):
+            run.prepare(parser.parse_args([]), parser, bad)
+
+
+def test_config_boundaries_and_replay_without_policy_clock(tmp_path):
+    import json
+    from examples.simBenchmarks.ManiSkill import run
+
+    parser = run.build_parser()
+    for argv in (["--action-hz", "10", "--policy", "pick"], ["--inference-hz", "0"],
+                 ["--control-hz", "30"], ["--horizon", "0"], ["--refresh", "0"],
+                 ["--inference-hz", "7", "--refresh", "6"]):
+        with pytest.raises(SystemExit):
+            run.prepare(parser.parse_args(argv), parser, {})
+    cfg, _, _ = run.prepare(parser.parse_args(["--inference-hz", "2.5", "--checkpoint", "model.pt"]),
+                            parser, {"policy": "pick"})
+    assert cfg["inference_hz"] == 2.5 and "refresh" not in cfg
+    assert cfg["timing_sources"]["inference_hz"] == "cli"
+    archive = tmp_path/"demo.npz"
+    raw = dict(cfg, action_hz=10, horizon=50, scheduler="must_not_import:Mock",
+               action_spec=dict(horizon=50, action_hz=10))
+    np.savez(archive, actions=np.ones((7, 3)), settings=json.dumps(raw), seed=1)
+    replay, _, _ = run.prepare(parser.parse_args(["--replay", str(archive)]), parser, {})
+    assert replay["mode"] == "step" and replay["refresh"] == 1
+    assert not {"action_hz", "action_spec", "inference_hz", "scheduler"}.intersection(replay)
+    with pytest.raises(SystemExit):
+        run.prepare(parser.parse_args(["--replay", str(archive), "--scheduler", "unknown:Class"]), parser, {})
+    with pytest.raises(ValueError, match="Scheduler"):
+        run.load_scheduler("numpy:array")
+    for key in ("--inference-hz", "--action-hz", "--control-hz", "--horizon", "--refresh"):
+        with pytest.raises(SystemExit):
+            run.prepare(parser.parse_args(["--replay", str(archive), key, "5"]), parser, {})
+
+
+def test_duration_tracks_control_overrides():
+    from examples.simBenchmarks.ManiSkill.configs import resolve_config
+    assert resolve_config({"control_hz": 100}, {})["steps"] == 600
+    # 任务 YAML 与命令行的两次覆盖也必须相对任务原定时长换算。
+    assert resolve_config({"control_hz": 100}, {"control_hz": 25})["steps"] == 150
+    piper = dict(env_id="StarVLA-Tabletop-v1", robot="piper_x", control_hz=50, steps=361)
+    assert resolve_config(piper, {"control_hz": 25})["steps"] == 181
+    assert resolve_config(piper, {"control_hz": 25, "steps": 90})["steps"] == 90

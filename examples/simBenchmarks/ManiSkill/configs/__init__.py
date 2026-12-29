@@ -42,13 +42,9 @@ def resolve_config(raw, overrides):
     sources = cfg["timing_sources"] = {k: "cli" if k in overrides else origin if k in raw else "default"
                                        for k in keys if k in cfg}
     # 有显式步数时以该预算为准。单独覆盖控制频率时保留任务原定秒数。
-    if "control_hz" in overrides and "steps" not in overrides:
-        original = raw.get("control_hz", defaults["control_hz"] if cfg["env_id"] == ms.PICK else 20)
-    elif cfg["env_id"] == ms.PICK and "control_hz" in raw and "steps" not in supplied:
-        original = defaults["control_hz"]
-    else:
-        original = cfg["control_hz"]
-    if original != cfg["control_hz"]:
+    default_rate = defaults["control_hz"] if cfg["env_id"] == ms.PICK else 20
+    original = raw.get("control_hz", default_rate) if "steps" in raw else default_rate
+    if "steps" not in overrides and original != cfg["control_hz"] and cfg["policy"] != "replay":
         from starVLA.simulation.scheduling import positive_int
         prev = positive_int("control_hz", original)
         now = positive_int("control_hz", cfg["control_hz"])

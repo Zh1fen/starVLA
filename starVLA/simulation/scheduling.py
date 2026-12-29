@@ -17,7 +17,7 @@ def validate_rates(cfg):
     physics = positive_int("physics_hz", cfg["physics_hz"])
     camera = positive_int("camera_hz", cfg["camera_hz"])
     if physics % control or camera > control:
-        raise ValueError("physics_hz 必须整除成控制周期，camera_hz 不能超过 control_hz")
+        raise ValueError("physics_hz 必须是 control_hz 的整数倍，camera_hz 不能超过 control_hz")
     if "action_hz" in cfg and positive_int("action_hz", cfg["action_hz"]) > control:
         raise ValueError("action_hz 高于 control_hz 会丢失动作，请调整控制频率")
     if "horizon" in cfg:
@@ -28,7 +28,7 @@ def validate_rates(cfg):
 def request_rate(cfg, control):
     """None 表示旧式按 refresh 步相对刷新。显式 Hz 模式使用有理数时间表。"""
     if "inference_hz" not in cfg:
-        positive_int("refresh", cfg["refresh"])
+        positive_int("refresh", cfg.get("refresh"))
         return None
     if "refresh" in cfg:
         raise ValueError("不能同时指定 refresh 和 inference_hz")
@@ -50,6 +50,28 @@ class ActionSpec:
         for key in ("horizon", "action_hz", "dim"):
             positive_int(key, getattr(self, key))
 
+    @classmethod
+    def resolve(cls, policy, cfg, command_dim):
+        codec = getattr(policy, "codec", None)
+        dim = codec.dim if codec is not None else command_dim
+        spec = getattr(policy, "action_spec", None)
+        if spec is None:
+            spec = cls(cfg["horizon"], cfg.get("action_hz", cfg["control_hz"]), dim)
+        if not isinstance(spec, cls):
+            raise ValueError("策略 action_spec 必须为 ActionSpec")
+        spec.check(cfg, dim)
+        return spec
+
+    def bind(self, cfg, source):
+        """在打开数据集前写入有效布局。实际采集行频率始终为控制频率。"""
+        cfg.update(horizon=self.horizon, action_hz=self.action_hz, action_spec=self.metadata(cfg["control_hz"]))
+        sources = dict(cfg.get("timing_sources", {}))
+        if source:
+            sources.update(horizon=source, action_hz=source)
+        else:
+            sources.setdefault("action_hz", "control_hz")
+        cfg["timing_sources"] = sources
+
     def check(self, cfg, dim):
         if self.dim != dim:
             raise ValueError("策略输出维度与动作解码器或原生布局不匹配")
@@ -57,7 +79,7 @@ class ActionSpec:
             raise ValueError("action_hz 高于 control_hz，不能无损下发全部动作")
         for key in ("action_hz", "horizon"):
             origin = cfg.get("timing_sources", {}).get(key)
-            if (key == "action_hz" or origin in ("yaml", "cli")) and key in cfg:
+            if (key == "action_hz" or origin in ("yaml", "cli", "checkpoint", "policy")) and key in cfg:
                 if positive_int(key, cfg[key]) != getattr(self, key):
                     raise ValueError(f"{key} 与策略声明冲突")
 

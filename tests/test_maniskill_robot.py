@@ -887,3 +887,73 @@ def test_model_clock_and_servo_clock_have_different_specs(uid, tmp_path, monkeyp
     save()
     with pytest.raises(ValueError, match="频率"):
         load_policy(ckpt, live)
+
+
+@pytest.mark.skipif(os.getenv("STARVLA_TEST_PHYSICS") != "1", reason="需要 ManiSkill 和 Vulkan")
+@pytest.mark.parametrize("name", ["panda", "piper_x"])
+@pytest.mark.parametrize("space", ["eef", "joint"])
+def test_physics_tracking_matches_expanded_targets(name, space):
+    """同一条已知目标序列对照逐步解码。检验低频策略不会加快动作或重复叠加增量。"""
+    from contextlib import closing
+    import yaml
+    from examples.simBenchmarks.ManiSkill import tasks
+    from examples.simBenchmarks.ManiSkill.configs import CONFIG_DIR, resolve_config
+    from starVLA.simulation.runtime import Clock
+    from starVLA.simulation.scheduling import ActionSpec
+
+    fmt = ActionFormat(space)
+    raw = yaml.safe_load((CONFIG_DIR/f"{name}.yaml").read_text())
+    raw.pop("refresh", None)
+    raw.pop("horizon", None)
+    cfg = resolve_config(raw, dict(mode="step", control=fmt.controller, inference_hz=.2, steps=250))
+    with closing(tasks.make(cfg)) as env:
+        ms.configure(env, cfg)
+        adapter = ms.Environment(env, cfg)
+        adapter.reset(173)
+        codec = ActionCodec(cfg["robot_spec"], fmt)
+        x = adapter.observe()
+        q = x[:codec.robot.dof]
+        swing = .024*np.sin(np.linspace(0, 2*np.pi, 50))
+        joints = np.tile(q, (50, 1))
+        joints[:, 0] += swing
+        if space == "eef":
+            kin = Kinematics(codec.robot)
+            arm = np.array([pose_vector(kin.fk(y)) for y in joints])
+        else:
+            arm = joints
+        goals = np.column_stack((arm, np.where(np.arange(50) < 25, .8, .3)))
+
+        def track(hz):
+            adapter.reset(173)
+            targets = np.repeat(goals, hz//10, axis=0)
+            assert len(targets) == hz*5
+
+            def policy(obs):
+                return codec.encode(targets, obs["state"])
+
+            policy.codec = codec
+            policy.action_spec = ActionSpec(len(targets), hz, codec.dim)
+            clock = Clock(cfg, lambda _: None)
+            states, commands = [], []
+            with closing(Actions(policy, cfg, adapter.action_layout())) as actor, adapter.bind(clock, actor.guard):
+                for k in range(250):
+                    actor.guard.begin_step()
+                    y = adapter.observe().copy()
+                    cmd, src = actor.get(dict(step=k, state=y, current_state=y, state_tick=clock.ticks))
+                    assert src == 0 and actor.action_index == k*hz//50
+                    assert cmd[-1] == pytest.approx(.8 if k < 125 else .3)
+                    adapter.step(cmd)
+                    commands.append(cmd)
+                    states.append(adapter.observe().copy())
+                assert actor.requests == 1 and not actor.queue and not actor.guard.rejections
+                assert clock.ticks == 2500 and clock.ticks/clock.hz == 5
+            return np.array(states), np.array(commands)
+
+        slow, scmd = track(10)
+        full, fcmd = track(50)
+        joint_delta = np.max(abs(slow[:, :codec.robot.dof]-full[:, :codec.robot.dof]))
+        tcp_delta = np.max(np.linalg.norm(slow[:, -7:-4]-full[:, -7:-4], axis=-1))
+        travel = np.ptp(slow[:, 0])
+        print("RATE_TRACK", name, space, "joint_rad", joint_delta, "tcp_m", tcp_delta, "range_rad", travel)
+        assert travel > .01 and joint_delta < 1e-4 and tcp_delta < 1e-4
+        np.testing.assert_allclose(scmd, fcmd, atol=1e-4, rtol=0)

@@ -9,6 +9,7 @@ from .. import maniskill as ms, recorder
 from ..evaluator import run_episode, video
 from ..policy import load_policy
 from ..renderer import Camera
+from ..scheduling import ActionSpec, Scheduler
 from .rendering import Replica
 from .trajectory import native_recorder, verify
 
@@ -75,7 +76,8 @@ def _report(out, cfg, results, stats, trace, frames):
     print(json.dumps(stats), flush=True)
 
 
-def run_series(cfg, make, out, *, source=None, record=False, dataset=None, checkpoint=None):
+def run_series(cfg, make, out, *, source=None, record=False, dataset=None, checkpoint=None,
+               scheduler_factory=Scheduler):
     """评测、在线采集和离线回放共用同一时钟及渲染器。HDF5 写入不占用实时控制周期。"""
     results = []
     with ExitStack() as stack:
@@ -86,13 +88,9 @@ def run_series(cfg, make, out, *, source=None, record=False, dataset=None, check
         if source and source.recorded:
             ms.check_interface(source.recorded, cfg, replay=True)
         policy = load_policy(checkpoint, cfg) if checkpoint else None
-        (out / "config.json").write_text(json.dumps(
-            dict(cfg, checkpoint=checkpoint, dataset=dataset, replay=source.path if source else None),
-            default=str, indent=2))
         raw = stack.enter_context(source.open()) if source else None
-        add = stack.enter_context(recorder.dataset_writer(dataset, cfg))
-        recording = None
-        if not source and (record or add):
+        recording = add = None
+        if not source and (record or dataset is not None):
             # 在线策略的动作与图像按实际时刻入库。另在独立物理重放时保存原生轨迹。
             if checkpoint:
                 recording = native_recorder(env, out, kind="policy", description=f"ACT {checkpoint}")
@@ -107,7 +105,7 @@ def run_series(cfg, make, out, *, source=None, record=False, dataset=None, check
             adapter = ms.Environment(env, settings)
             if source:
                 row = source.rows[i]
-                ep = source.read(raw, row, env, require_success=add is not None)
+                ep = source.read(raw, row, env, require_success=dataset is not None)
                 ep.reset(env)
                 seed = ep.seed
                 settings.update(steps=len(ep.actions), reset_options=ep.options)
@@ -117,10 +115,21 @@ def run_series(cfg, make, out, *, source=None, record=False, dataset=None, check
                 controller = policy if policy is not None else ms.controller_for(env, cfg, seed)
                 if hasattr(controller, "plan") and not cfg.get("fixed_steps"):
                     settings["steps"] = max(cfg["steps"], len(controller.plan) + 10)
+            # 插件可以在场景重置后才确定动作布局。创建数据集前必须取得实际策略声明。
+            if i == 0:
+                spec = ActionSpec.resolve(controller, cfg, len(cfg["action_names"]))
+                origin = "checkpoint" if checkpoint else "policy" if hasattr(controller, "action_spec") else None
+                spec.bind(cfg, origin)
+                settings.update({key: cfg[key] for key in ("horizon", "action_hz", "action_spec", "timing_sources")})
+                (out/"config.json").write_text(json.dumps(
+                    dict(cfg, checkpoint=checkpoint, dataset=dataset, replay=source.path if source else None),
+                    default=str, indent=2))
+                add = stack.enter_context(recorder.dataset_writer(dataset, cfg))
             if recording or source:
                 ms.check_base(env, cfg)
                 initial = env.get_state().cpu().numpy().copy()
-            stats, trace, frames = run_episode(adapter, camera, settings, controller, seed, warmup=policy is not None)
+            stats, trace, frames = run_episode(adapter, camera, settings, controller, seed,
+                                               warmup=policy is not None, scheduler_factory=scheduler_factory)
             if source:
                 index = row["episode_id"]
                 stats.update(replay_episode=index, source_episode=source.source_ids[index],
@@ -195,7 +204,7 @@ def convert_official(path, cfg, source):
         (work / "meta/replay.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
 
 
-def select_checkpoint(root, out, cfg, make):
+def select_checkpoint(root, out, cfg, make, *, scheduler_factory=Scheduler):
     """同一组场景比较已完整保存的检查点，成功率相同优先留出集误差更低者。"""
 
     scores = {}
@@ -229,7 +238,8 @@ def select_checkpoint(root, out, cfg, make):
                 seed = cfg["seed"]+i
                 adapter = ms.Environment(env, settings)
                 adapter.reset(seed, settings.get("reset_options"))
-                stats, trace, frames = run_episode(adapter, camera, settings, policy, seed, warmup=i == 0)
+                stats, trace, frames = run_episode(adapter, camera, settings, policy, seed,
+                                                   warmup=i == 0, scheduler_factory=scheduler_factory)
                 trials.append(stats)
                 stem = sub/f"episode_{i:04d}"
                 stem.with_suffix(".json").write_text(json.dumps(dict(stats=stats, **trace)))

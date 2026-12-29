@@ -169,7 +169,7 @@ class Trajectories:
         cfg = dict(self.recorded)
         for key in ("modules", "policy", "render_device", "checkpoint", "dataset", "replay",
                     "teleop_port", "teleop_input", "attempts", "per_cell", "fixed_steps", "reset_options",
-                    "inference_hz", "action_hz", "timing_sources", "action_spec"):
+                    "inference_hz", "action_hz", "timing_sources", "action_spec", "scheduler"):
             cfg.pop(key, None)
         if self.native and not self.recorded:
             kwargs = dict(self.env_info.get("env_kwargs") or {})

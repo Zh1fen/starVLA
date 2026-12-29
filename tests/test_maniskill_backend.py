@@ -59,7 +59,20 @@ def test_external_record_and_fresh_process_replay(plugin, tmp_path):
     demo = tmp_path / "solver"
     online = tmp_path / "policy"
     replay = tmp_path / "replay"
-    _cli(*opts, "--policy", "lab_steps", "--record", "--output", online)
+    schedule = tmp_path/"schedule.yaml"
+    schedule.write_text("stop_on_done: false\n")
+    _cli(*opts, "--config", schedule, "--policy", "lab_steps", "--scheduler", f"{MODULE}:LabScheduler",
+         "--collect", tmp_path/"online_dataset", "--instruction", "Keep the block still.", "--output", online)
+    online_trace = json.loads((online / "episode_0000.json").read_text())
+    assert [r["source"] for r in online_trace["control"]] == [0, 0, 2]
+    assert [r["action_index"] for r in online_trace["control"]] == [0, 0, 0]
+    assert online_trace["stats"]["scheduler"] == "LabScheduler"
+    assert "scheduler" not in Trajectories(online).settings()
+    for settings in (json.loads((online/"config.json").read_text()), Trajectories(online).recorded,
+                     json.loads((tmp_path/"online_dataset/meta/starvla.json").read_text())):
+        assert settings["action_spec"] == online_trace["stats"]["action_spec"]
+        assert (settings["horizon"], settings["action_hz"], settings["control_hz"]) == (5, 10, 20)
+    assert json.loads((tmp_path/"online_dataset/meta/info.json").read_text())["fps"] == 20
     _cli(*opts, "--policy", "lab_episode", "--record", "--output", demo)
     assert json.loads((online / "results.json").read_text())["verified"] == 1
     assert json.loads((demo / "record.json").read_text())["saved"] == 1

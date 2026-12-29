@@ -41,13 +41,13 @@ class Clock:
                 self.poll()
                 gap = due - perf_counter()
             if gap > 0:
-                if self.wait_mode == "sleep":
+                # 控制周期末即将准备下一条命令。hybrid 仅在后半段切换为短轮询。
+                early = self.ticks % self.control_period < self.control_period//2
+                if self.wait_mode == "sleep" or (self.wait_mode == "hybrid" and early):
                     sleep(gap)
                 else:
-                    # hybrid 只在最后 0.25 ms 让出时间片，减少持续轮询的 CPU 开销。
-                    margin = .002 if self.wait_mode == "yield" else .00025
-                    if gap > margin:
-                        sleep(gap - margin)
+                    if gap > .002:
+                        sleep(gap - .002)
                     while perf_counter() < due:
                         os.sched_yield()
             self.started.append(perf_counter())
@@ -111,15 +111,9 @@ class Actions:
         self.layout = layout
         self.hold = Hold(layout)
         self.dim = len(self.hold.value)
-        output_dim = self.codec.dim if self.codec else self.dim
-        # 老的单元调用只给出控制步数，此时一个动作就是一步。
+        # 兼容只给出控制步数的调用，此时一个动作就是一步。
         control = cfg.get("control_hz", 1)
-        self.spec = getattr(policy, "action_spec", None)
-        if self.spec is None:
-            self.spec = ActionSpec(cfg["horizon"], cfg.get("action_hz", control), output_dim)
-        if not isinstance(self.spec, ActionSpec):
-            raise ValueError("策略 action_spec 必须为 ActionSpec")
-        self.spec.check(dict(cfg, control_hz=control), output_dim)
+        self.spec = ActionSpec.resolve(policy, dict(cfg, control_hz=control), self.dim)
         if self.spec.action_hz != control and not self.codec and (
                 self.to_control is not None or not self.hold.keep.all()):
             raise ValueError("增量或混合指令不能跨频率重复下发，请先解码为绝对目标")

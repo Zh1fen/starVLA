@@ -685,7 +685,7 @@ def test_stop_with_inflight_and_reset_cannot_leak():
         assert [r["action_index"] for r in trace["control"]] == [0, 1]
 
 
-def test_hybrid_wait_never_enters_last_window_early(monkeypatch):
+def test_hybrid_wait_targets_second_half_without_advancing_physics(monkeypatch):
     from starVLA.simulation import runtime
     now = [0.]
     sleeps = []
@@ -698,8 +698,10 @@ def test_hybrid_wait_never_enters_last_window_early(monkeypatch):
     monkeypatch.setattr(runtime, "sleep", wait)
     monkeypatch.setattr(runtime.os, "sched_yield", lambda: now.__setitem__(0, now[0]+.00005), raising=False)
     clock = Clock(dict(config(), clock_wait="hybrid"), None)
-    clock.wait()
-    clock.finish()
-    clock.wait()
-    assert len(sleeps) == 1 and 0 < sleeps[0] < .002
-    assert .002 <= now[0] < .002051
+    for k in range(10):
+        clock.wait()
+        assert k/500 <= now[0] < k/500+.000051
+        clock.finish()
+    assert len(sleeps) == 4
+    np.testing.assert_allclose(sleeps, [.002]*4, rtol=0, atol=1e-12)
+    assert len(clock.started) == len(clock.ended) == 10

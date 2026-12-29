@@ -128,8 +128,7 @@ def load_policy(checkpoint, cfg):
     elif mode != "native":
         predict.to_control = legacy.tcp_control
     predict.action_spec = spec
-    cfg.update(horizon=spec.horizon, action_hz=spec.action_hz, action_spec=spec.metadata(cfg["control_hz"]))
-    cfg["timing_sources"] = dict(cfg.get("timing_sources", {}), horizon="checkpoint", action_hz="checkpoint")
+    spec.bind(cfg, "checkpoint")
     predict.supports_warmup = True
     predict.reset = features.reset
     return predict

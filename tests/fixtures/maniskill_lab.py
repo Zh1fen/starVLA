@@ -8,6 +8,7 @@ from mani_skill.utils.registration import register_env
 
 from examples.simBenchmarks.ManiSkill.tasks.tabletop import Tabletop
 from starVLA.simulation.maniskill import action_layout, register_policy, register_solver
+from starVLA.simulation.scheduling import ActionSpec, Scheduler
 
 
 @register_agent()
@@ -71,7 +72,16 @@ LabTask.register_robot(LabArm.uid, initialize=initialize)
 @register_policy("lab_steps")
 def policy(env, cfg):
     hold = action_layout(env, cfg)["neutral"]
-    return lambda obs: np.tile(hold, (cfg["horizon"], 1))
+    def predict(obs):
+        return np.tile(hold, (5, 1))
+
+    predict.action_spec = ActionSpec(5, cfg["control_hz"]//2, len(hold))
+    return predict
+
+
+class LabScheduler(Scheduler):
+    def request(self, k, busy):
+        return not busy and k % 2 == 0
 
 
 @register_solver("lab_episode")

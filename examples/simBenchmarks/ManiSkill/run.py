@@ -1,5 +1,6 @@
 """从 StarVLA 根目录运行 python -m examples.simBenchmarks.ManiSkill.run。"""
 import argparse
+import importlib
 import json
 from pathlib import Path
 from time import strftime
@@ -14,7 +15,7 @@ from starVLA.simulation.maniskill import controller_for  # noqa: F401
 from starVLA.simulation.policy import load_policy  # noqa: F401
 from starVLA.simulation.maniskill.trajectory import Trajectories, merge_native, replay_official
 
-from starVLA.simulation.scheduling import validate_rates
+from starVLA.simulation.scheduling import Scheduler, validate_rates
 
 from .configs import DEFAULT_CONFIG, config_path, resolve_config
 
@@ -70,11 +71,12 @@ def build_parser():
     parser.add_argument("--asset-root", type=Path, help="为注册表索引 visual、collision 文件夹下的同名 GLB")
     parser.add_argument("--export-gallery", action="store_true", help="从当前注册表刷新展厅索引")
     parser.add_argument("--module", action="append", dest="modules")
+    parser.add_argument("--scheduler", help="显式指定调度器类，格式为 package.module:ClassName")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--select-from", type=Path, help="只在验证场景上选择闭环成功率最高的检查点")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--clock-wait", choices=["sleep", "yield", "hybrid"],
-                        help="实时等待方式，hybrid 只在最后 0.25 ms 让出时间片，yield 会额外占用 CPU")
+                        help="实时等待方式，hybrid 在控制周期后半段让出时间片，yield 会额外占用 CPU")
     parser.add_argument("--rgb-readback", choices=["auto", "native", "host"],
                         help="RGB 读回方式，auto 对支持的单环境用 Vulkan 主机读回")
     parser.add_argument("--mode", choices=["step", "realtime_sync", "realtime_async"])
@@ -88,7 +90,7 @@ def prepare(args, parser, raw):
     """校验运行方式并确定任务、动作和时钟。回放只允许覆盖输出及渲染相关参数。"""
     from .experts.official import needs_planner
     from .tasks import TASK
-    option_names = ("env_id", "robot", "policy", "control", "mode", "alignment", "episodes", "seed",
+    option_names = ("env_id", "robot", "policy", "control", "mode", "alignment", "episodes", "seed", "scheduler",
                     "steps", "delay_ms", "refresh", "inference_hz", "action_hz", "control_hz", "horizon",
                     "video", "modules", "rgb_readback", "clock_wait",
                     "instruction", "per_cell", "attempts", "teleop_input", "teleop_port", "size", "camera_hz")
@@ -116,8 +118,9 @@ def prepare(args, parser, raw):
         parser.error("官方格式转换需要 --collect 目录")
     source = None
     if args.replay:
-        if any(k in overrides or k in raw for k in ("inference_hz", "action_hz")) or args.horizon is not None:
-            parser.error("原始轨迹按实际控制步回放，不能覆盖动作块和推理频率")
+        if any(k in overrides or k in raw for k in ("inference_hz", "action_hz", "scheduler")) or (
+                args.horizon is not None or args.control_hz is not None):
+            parser.error("原始轨迹按实际控制步回放，不能覆盖调度器、动作块或控制与推理频率")
         if any(v is not None for v in (args.seed, args.steps, args.policy, args.control, args.refresh,
                                        args.delay_ms, args.teleop_input, args.teleop_port,
                                        args.per_cell, args.attempts)):
@@ -144,7 +147,7 @@ def prepare(args, parser, raw):
             cfg = resolve_config(raw, overrides)
         except ValueError as exc:
             parser.error(str(exc))
-        cfg["fixed_steps"] = args.steps is not None
+        cfg["fixed_steps"] = args.steps is not None or cfg["timing_sources"]["steps"] == "duration"
     ms.load_registry(cfg.get("modules", ()))
     if args.checkpoint or args.select_from:
         # 权重评测不使用 YAML 中的脚本专家，候选权重由筛选器逐个记录。
@@ -173,7 +176,7 @@ def prepare(args, parser, raw):
     if cfg.get("attempts") is not None and not solver:
         parser.error("--attempts 只用于整回合专家")
     if solver:
-        if "inference_hz" in cfg or "action_hz" in cfg or args.horizon is not None:
+        if any(k in cfg for k in ("inference_hz", "action_hz", "scheduler")) or args.horizon is not None:
             parser.error("整回合专家自行推进环境，不使用模型时序参数")
         if args.mode not in (None, "step") or args.delay_ms:
             parser.error("整回合专家直接推进环境，请使用 step 模式且不注入延迟")
@@ -194,7 +197,7 @@ def prepare(args, parser, raw):
     if any(type(cfg[k]) is not int or cfg[k] <= 0 for k in ("episodes", "steps", "size")) or (
             type(cfg["delay_ms"]) is not int or cfg["delay_ms"] < 0):
         parser.error("分辨率、步数、回合数或延迟无效")
-    if cfg["policy"] in ("random", "hold") and (
+    if cfg["policy"] in ("random", "hold", "pick", "push", "table") and (
             cfg.get("action_hz", cfg["control_hz"]) != cfg["control_hz"]):
         parser.error("内置逐步脚本按控制周期生成动作，不能重解释 action_hz")
     if args.dataset_format == "maniskill" and (cfg["alignment"] != "latest" or args.camera_hz):
@@ -208,6 +211,19 @@ def prepare(args, parser, raw):
     if args.collect and not cfg.get("instruction"):
         parser.error("采集需要在 YAML 设置 instruction 或指定 --instruction")
     return cfg, source, solver
+
+
+def load_scheduler(path):
+    """仅解析用户指定的本地扩展。回放不载入归档中的代码路径。"""
+    if path is None:
+        return Scheduler
+    module, sep, name = path.partition(":")
+    if not sep or not name.isidentifier() or not all(x.isidentifier() for x in module.split(".")):
+        raise ValueError("调度器使用 package.module:ClassName")
+    cls = getattr(importlib.import_module(module), name, None)
+    if not isinstance(cls, type) or not issubclass(cls, Scheduler):
+        raise ValueError(f"{path} 需要继承 Scheduler")
+    return cls
 
 
 def main(argv=None):
@@ -237,6 +253,7 @@ def main(argv=None):
             print(json.dumps(index, indent=2))
         return
     cfg, source, solver = prepare(args, parser, raw)
+    scheduler = load_scheduler(cfg.get("scheduler"))
     if args.inspect:
         env = make(cfg)
         try:
@@ -252,7 +269,7 @@ def main(argv=None):
     print("输出", out, flush=True)
     (out/"config.json").write_text(json.dumps(cfg, indent=2))
     if args.select_from:
-        return select_checkpoint(args.select_from, out, cfg, make)
+        return select_checkpoint(args.select_from, out, cfg, make, scheduler_factory=scheduler)
     convert = args.dataset_format == "maniskill"
     if solver:
         if needs_planner(cfg):
@@ -263,7 +280,7 @@ def main(argv=None):
             print("未提交成功示范，未创建数据集")
             return
     elif not source and convert:
-        run_series(cfg, make, out, record=True, checkpoint=args.checkpoint)
+        run_series(cfg, make, out, record=True, checkpoint=args.checkpoint, scheduler_factory=scheduler)
     if not source and (solver or convert):
         if not args.collect and not args.target_control and args.replay_engine == "starvla":
             return
@@ -280,7 +297,7 @@ def main(argv=None):
         if not args.collect and not cfg["video"]:
             print("已通过官方回放", source.path, flush=True)
             return
-    return run_series(cfg, make, out, source=source, dataset=args.collect,
+    return run_series(cfg, make, out, source=source, dataset=args.collect, scheduler_factory=scheduler,
                       record=args.record, checkpoint=args.checkpoint)
 
 
