@@ -2,6 +2,8 @@
 
 [相对动作的闭环纠偏](#相对动作的闭环纠偏) · [分块相对动作对照](#分块相对动作对照) · [双相机绝对目标结果](#双相机-act-抓放复测) · [运行步骤](../../../examples/simBenchmarks/ManiSkill/README.md) · [训练配方](../../../examples/simBenchmarks/ManiSkill/configs/act.yaml)
 
+本文保留当时的配方和命令。Phase 2 起，复现旧 Panda XYZ 实验使用 `--legacy-tcp relative` 或 `--legacy-tcp absolute`。新的完整相对末端位姿用 `--action-space eef --action-representation relative`，标签维度和旋转语义均有变化。见[当前动作说明](../../../examples/simBenchmarks/ManiSkill/README.md#两种机械臂的动作表示)。
+
 ## 实验设置
 
 - SYSU 共享工作区。基于 `798e9cf` 加本次工作区改动，实验编号 `panda_p0_20261224_0624`。采集与训练在 A100 卡 2，独立回放和闭环测试使用 A100 卡 0。两卡均为共享设备，实时数据受同期负载影响。
