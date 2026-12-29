@@ -70,7 +70,7 @@ def _worker(destination):
         return
 
     from examples.simBenchmarks.ManiSkill import tasks
-    from starVLA.simulation.collection import record_solutions
+    from starVLA.simulation.maniskill.collection import record_solutions
     out = Path(destination)
     cfg = json.loads((out / "config.json").read_text())
     record_solutions(cfg, tasks.make, out)

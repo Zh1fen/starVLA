@@ -120,3 +120,62 @@ def embodiment(uid):
                           ("panda_finger_joint1", "panda_finger_joint2"), "panda_link8", "panda_hand_tcp",
                           1, (-.01, .04))
     raise ValueError(f"动作转换暂不支持本体 {uid}")
+
+
+def validate_layout(meta):
+    """按已核对的本体和原生控制器检查列顺序，避免两份元数据一起写错。"""
+    from .action import validate_spec
+
+    spec = meta.get("robot_spec")
+    mode = meta["actual_control"]
+    robot = validate_spec(spec, meta["robot_type"], mode, meta["control_hz"])
+    joints = [f"joint_{i+1}" for i in range(robot.qdim)]
+    tcp = ["tcp_x", "tcp_y", "tcp_z", "qw", "qx", "qy", "qz"]
+    width = robot.dof if spec["space"] == "joint" else 6
+    actions = [[f"arm_{i}" for i in range(width)] + ["gripper_0"]]
+    states = [joints+tcp, list(robot.arm+robot.fingers)+["x", "y", "z", "w", "qx", "qy", "qz"]]
+    if spec["space"] == "joint":
+        actions.append(list(robot.arm)+["grip"])
+    if robot.uid in ("panda", "panda_wristcam"):
+        states.append(joints[:-2]+["finger_l", "finger_r"]+tcp)
+        if mode == "pd_ee_delta_pose":
+            actions.append(["dx", "dy", "dz", "drx", "dry", "drz", "gripper"])
+        elif mode == "pd_joint_pos":
+            actions.append(joints[:robot.dof]+["gripper"])
+    if meta.get("qdim", robot.qdim) != robot.qdim or meta["state_names"] not in states:
+        raise ValueError("state_names 与本体关节、夹爪或末端顺序不匹配")
+    if meta["action_names"] not in actions:
+        raise ValueError("action_names 与原生控制器顺序不匹配")
+
+
+def check_guard_version(cfg):
+    if "ik_guard_version" in cfg:
+        version = cfg["ik_guard_version"]
+        if type(version) is not int or version != 1 or cfg.get("actual_control") != "pd_ee_delta_pose":
+            raise ValueError("轨迹使用未知的末端控制保护版本或控制器")
+        if not cfg.get("robot_spec"):
+            raise ValueError("末端控制保护缺少本体描述")
+
+
+def check_interface(recorded, current):
+    """训练、评测和动作重放共用字段约定。旧记录可能缺少控制器类名。"""
+    for key in ("robot_type", "actual_control", "action_names", "state_names", "cameras", "controller_classes"):
+        if key == "controller_classes" and key not in recorded:
+            continue
+        if key not in recorded or key not in current or recorded[key] != current[key]:
+            raise ValueError(f"示范和运行环境的 {key} 不一致")
+    check_guard_version(recorded)
+    check_guard_version(current)
+    if recorded.get("ik_guard_version") != current.get("ik_guard_version"):
+        raise ValueError("示范和运行环境的 IK 保护版本不一致")
+    if "robot_spec" in recorded:
+        from .action import base_matrix
+        a, b = dict(recorded["robot_spec"]), dict(current.get("robot_spec") or {})
+        if ("world_from_base" not in a or "world_from_base" not in b
+                or not np.allclose(base_matrix(a), base_matrix(b), atol=1e-6, rtol=0)):
+            raise ValueError("示范和运行环境的基座位姿不一致")
+        del a["world_from_base"], b["world_from_base"]
+        if a != b:
+            raise ValueError("示范和运行环境的本体或控制器不一致")
+    if list(recorded["cameras"]) != list(current["cameras"]):
+        raise ValueError("示范和运行环境的相机顺序不一致")

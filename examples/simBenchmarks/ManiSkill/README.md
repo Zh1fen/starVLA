@@ -7,7 +7,7 @@
 | 要做的事 | 从哪里开始 |
 | --- | --- |
 | 运行、回放或采集 | [run.py](run.py) 和 [任务配置](configs/) |
-| 录制、重放或转换示范 | [采集流程](../../../starVLA/simulation/collection.py)、[轨迹合并与官方回放](../../../starVLA/simulation/trajectory.py)、[LeRobot 输出](../../../starVLA/simulation/recorder.py) |
+| 录制、重放或转换示范 | [采集流程](../../../starVLA/simulation/maniskill/collection.py)、[轨迹合并与官方回放](../../../starVLA/simulation/maniskill/trajectory.py)、[LeRobot 输出](../../../starVLA/simulation/recorder.py) |
 | 官方规划与人工演示 | [规划器](experts/official.py)、[遥操作](experts/teleop.py)、[网页控件](gallery/teleop.html) |
 | 训练 ACT | [train.py](train.py) 和 [act.yaml](configs/act.yaml) |
 | 添加任务或物体 | [抓放环境](tasks/pick_place.py)、[可配置桌面](tasks/tabletop.py) |
@@ -15,14 +15,15 @@
 | 本体与动作 | [本体描述](../../../starVLA/simulation/robot/embodiment.py)、[离线运动学](../../../starVLA/simulation/robot/kinematics.py)、[动作转换](../../../starVLA/simulation/robot/action.py) |
 | 修改专家策略 | [Panda](experts/panda.py)、[PiPER X](experts/piper_x.py) |
 | 转换本体或调用规划器 | [资产转换](tools/prepare_piper_x.py)、[MPLib 规划](tools/plan.py) |
-| 修改实时调度或渲染 | [时钟与动作队列](../../../starVLA/simulation/runtime.py)、[独立渲染](../../../starVLA/simulation/renderer.py) |
-| 修改策略加载或评测 | [策略](../../../starVLA/simulation/policy.py)、[评测](../../../starVLA/simulation/evaluator.py) |
+| 修改公共执行接口 | [环境协议和控制结果](../../../starVLA/simulation/environment.py)、[闭环执行器](../../../starVLA/simulation/evaluator.py) |
+| 修改实时调度或渲染 | [时钟与动作队列](../../../starVLA/simulation/runtime.py)、[进程与帧管理](../../../starVLA/simulation/renderer.py)、[场景快照与相机](../../../starVLA/simulation/maniskill/rendering.py) |
+| 修改策略加载或评测 | [ACT 适配](../../../starVLA/simulation/policy/act.py)、[旧 Panda 实验](../../../starVLA/simulation/policy/legacy.py) |
 
-[ManiSkill 适配器](../../../starVLA/simulation/maniskill.py) 管理注册表、动作和状态接口及物理步钩子。仿真入口负责选任务、配置和输出目录。训练和评测共享归一化逻辑，加载已有 ACT 权重无需导入训练脚本。
+[ManiSkill 后端](../../../starVLA/simulation/maniskill/)负责[插件注册](../../../starVLA/simulation/maniskill/registry.py)、[原生控制与物理回调](../../../starVLA/simulation/maniskill/environment.py)、原生轨迹和 RGB 渲染。公共执行器只使用环境接口。每个回合由采集或筛选入口重置主场景一次，按需恢复轨迹初态，再构建控制器。每次控制调用只下发一次原生动作，后端逐物理子步驱动时钟。录制时由原生录制器负责关闭底层环境。
 
 内置 YAML 统一放在 `configs/`。两个入口的 `--config` 仍识别原示例目录下的旧路径，用户自己的同名文件优先。导出的场景 YAML 可放在任意位置。
 
-如果自己的脚本直接导入旧模块，请相应调整。环境工厂从 `examples.simBenchmarks.ManiSkill.tasks` 导入 `make`，ACT 推理从 `starVLA.simulation.policy` 导入 `load_policy`，单回合执行从 `starVLA.simulation.evaluator` 导入 `run_episode`。新插件请直接使用 `robots.piper_x`、`experts.piper_x` 和 `tasks.tabletop` 的完整模块路径。运行入口加载内置任务后，旧插件的 PiPER X 和 Tabletop 导入路径仍可用。
+Python 脚本可从 `examples.simBenchmarks.ManiSkill.tasks` 导入 `make` 取得原生环境。配置解析后调用 `ms.configure(raw, cfg)`，再用 `ms.Environment(raw, cfg)` 适配公共接口。单回合执行用 `starVLA.simulation.evaluator.run_episode`，批量运行用 `starVLA.simulation.maniskill.collection.run_series`，原生轨迹用 `starVLA.simulation.maniskill.trajectory`，权重加载用 `starVLA.simulation.policy.load_policy`。
 
 验证记录见 [仿真回归与时序对照](../../../docs/lab/experiments/maniskill-simulation.md) 和 [Panda ACT 实验](../../../docs/lab/experiments/maniskill-panda-act.md)。
 
@@ -101,7 +102,7 @@ E=examples/simBenchmarks/ManiSkill
 | 新策略 | `policy: my_package.policy:make_policy`。工厂接收 `(env, cfg)`，返回可调用对象。输入包含 `image`、`state`、`step` 与时间戳，输出形状为 `[horizon, len(cfg["action_names"])]`。实时推理线程不得直接读写物理环境 |
 | 新任务、场景或机器人 | 在自己的 Python 模块中使用 ManiSkill 的 `register_env`、`register_scene_builder`、`register_agent`，再用 `modules: [my_package.tasks]` 或 `--module my_package.tasks` 在两个进程导入。新机器人通过下文的桌面适配接口声明初始姿态和专家。其他任务沿用各自的本体约束 |
 
-运行器使用 `env.step` 推进原生任务，保留原有物理钩子，只有显式声明 `starvla_fixed_horizon = True` 的单臂任务且配置 `stop_on_done: false` 时才用固定步数路径，逐步执行物理钩子、递增环境计数，只在末步计算成功。Panda 托盘默认使用此路径。自定义桌面通过 YAML 开启。实时适配要求存在本体状态、可恢复的场景快照、连续 Box 或多臂 Dict 动作及 RGB 相机。自定义任务若有未被物理快照记录的外观或内部状态，需自行同步并验证回放。需要原生向量环境、自定义观测模式或其他仿真后端时，使用以下 Python 接口，返回 Gym 包装器。这个入口不包含 StarVLA 的实时时钟。
+运行器使用 `env.step` 推进原生任务，保留原有物理钩子，只有本类或实例显式声明 `starvla_fixed_horizon = True` 的单臂任务且配置 `stop_on_done: false` 时才用固定步数路径，逐步执行物理钩子、递增环境计数，只在末步计算成功。Panda 托盘默认使用此路径。自定义桌面通过 YAML 开启。实时适配要求存在本体状态、可恢复的场景快照、连续 Box 或多臂 Dict 动作及 RGB 相机。自定义任务若有未被物理快照记录的外观或内部状态，需自行同步并验证回放。需要原生向量环境、自定义观测模式或其他仿真后端时，使用以下 Python 接口，返回 Gym 包装器。这个入口不包含 StarVLA 的实时时钟。
 
 ```python
 from starVLA.simulation.maniskill import create
@@ -112,6 +113,20 @@ try:
 finally:
     env.close()
 ```
+
+## 扩展任务与同步画面
+
+可运行的[插件示例](../../../tests/fixtures/maniskill_lab.py)展示了本体、任务、逐步策略和整回合专家。把自己的模块放在 Python 可搜索的路径，运行、采集、回放都显式传 `--module my_package.tasks`。主进程、渲染进程和规划进程各自导入模块。回放忽略存档中的模块和策略路径。继承任务时保留父类观测需要的字段，例如 `PickCubeEnv` 依赖 `is_grasped`。子类需要自行声明是否允许固定步数快速路径。
+
+普通刚体和连杆会按名称同步。单场景标准相机同步相对安装位姿，机械臂上的相机随连杆移动。物理进程是唯一推进时间的进程。新增任务时按需要实现下列接口。
+
+| 何时需要 | 接口和责任 |
+| --- | --- |
+| 改颜色、灯光、标记或其他额外视觉状态 | 在主场景实现 `starvla_visual_state(tick)`，返回可序列化的数据。在副本实现 `starvla_apply_visual_state(payload, tick)`，恢复当前帧完整外观。实时采样可能跳过中间帧，不能依赖逐帧增量。 |
+| 运行中替换资产或新增物体 | 更新非负整数 `starvla_scene_version`。副本实现 `starvla_rebuild_scene(version, payload)`，重建相同结构并设置对应版本。后端重新获取传感器和状态布局。对象名或维度不匹配时停止。 |
+| 判定依赖过去的事件 | 在主环境重置、更新任务历史。推块的 `was_lifted` 就属于此类。重放从种子、重置参数和初态开始逐步执行原生动作。单帧渲染快照不用于从中途恢复训练或任务。 |
+
+可通过 `test_rendered_scene_matches_physics_at_exposure` 离线对照主环境与副本。该测试会额外渲染参考图，因此不要用它测实时性能。闭环运行只有一个在途渲染请求，繁忙时跳过新请求。首帧等待就绪，复用缓冲区前先复制图像。进程退出、错序或超时会中止本次运行。超时上限可在 YAML 中设置 `render_timeout_s`，默认 120 秒。
 
 ## 扩展桌面本体与策略
 
@@ -228,7 +243,7 @@ OUT=playground/Checkpoints/experiments/$ID
 
 ## 观测与回放
 
-主进程缓存最近 32 次被相机接受的快照对应的机器人状态。控制步只能使用已经收到的图像。默认 `--alignment latest` 配对当前状态，`--alignment aligned` 配对图像拍摄时刻的状态。二者分别写入 LeRobot 的 `observation.current_state` 和 `observation.camera_state`，`observation.state` 记录实际输入，`observation.state_tick` 与 `observation.camera_tick` 记录物理步。训练同一份数据时可选任一配对方式，回测必须和训练一致。旧数据只有当前状态，限用 latest。
+相机只保留一个在途快照及其曝光时的本体状态，收到回执后按回合、帧号和物理步核对，再把图像与状态一起发布。控制步只能使用本回合已经收到的图像。忙时跳过的拍摄写入 `skipped_frames`，重置先等待上个回合的回执。默认 `--alignment latest` 配对当前状态，`--alignment aligned` 配对图像拍摄时刻的状态。二者分别写入 LeRobot 的 `observation.current_state` 和 `observation.camera_state`，`observation.state` 记录实际输入，`observation.state_tick` 与 `observation.camera_tick` 记录物理步。训练同一份数据时可选任一配对方式，回测必须和训练一致。旧数据只有当前状态，限用 latest。
 
 ## 示范采集与回放
 
@@ -346,14 +361,14 @@ M=examples.simBenchmarks.ManiSkill
 "$PY" -m "$M.run" --policy feedback --per-cell 4 --seed 4100 \
   --output "$EXP/native" --collect "$DATA" --no-video
 "$PY" -m "$M.train" --dataset "$DATA" --output "$EXP/act" \
-  --steps 2000 --batch-size 16 --action-representation relative
+  --steps 2000 --batch-size 16 --action-space eef --action-representation relative
 ```
 
-每区交替加入接近阶段的平面扰动并重新对准。独立渲染进程以 20 Hz 拍摄前视和腕部画面，50 Hz 控制流复用最新可用帧。训练输入为两路 RGB 和 16 维本体状态，动作块共用块起点作为平移参考。评测仍用 300 步和原有任务判定。旧的 `tools.native_demos` 命令已转发到相同入口，保留历史实验的调用方式。
+每区交替加入接近阶段的平面扰动并重新对准。独立渲染进程以 20 Hz 拍摄前视和腕部画面，50 Hz 控制流复用最新可用帧。训练输入为两路 RGB 和 16 维本体状态，整个动作块以请求时的末端位姿为参考。评测仍用 300 步和原有任务判定。旧的 `tools.native_demos` 命令已转发到相同入口，保留历史实验的调用方式。
 
 ## 两种机械臂的动作表示
 
-Franka Panda 与 PiPER X 都可选关节或末端目标，再选绝对或固定锚点相对表示。训练时显式传 `--action-space`，或在 [act.yaml](configs/act.yaml) 启用 `datasets.vla_data.action`。默认使用块起点相对表示。没有这个配置时沿用旧配方，原有权重无需转换。
+Franka Panda 与 PiPER X 都可选关节或末端目标，再选绝对或固定锚点相对表示。训练时显式传 `--action-space`，或在 [act.yaml](configs/act.yaml) 启用 `datasets.vla_data.action`。选择空间后默认使用固定锚点相对表示。既不选空间也不指定旧实验时，直接学习原生控制动作。单独传 `--action-representation relative` 或 `absolute` 需要在 YAML 中明确动作空间。
 
 | 训练参数 | 部署时的控制器 | 每步输出维数，包含夹爪 |
 | --- | --- | --- |
@@ -364,8 +379,12 @@ Franka Panda 与 PiPER X 都可选关节或末端目标，再选绝对或固定�
 
 ```bash
 M=examples.simBenchmarks.ManiSkill
-DATA=playground/Datasets/panda_native_261227_1530
-EXP="playground/Checkpoints/experiments/act_eef_$(date +%Y%m%d_%H%M%S)"
+ID="act_eef_$(date +%Y%m%d_%H%M%S)"
+DATA="playground/Datasets/$ID"
+EXP="playground/Checkpoints/experiments/$ID"
+# 旧示范缺少本体元数据时，从原生录制重新导出。已有新版数据可直接指定 DATA。
+"$PY" -m "$M.run" --replay playground/Checkpoints/experiments/panda_native_261227_1530/native \
+  --collect "$DATA" --no-video --output "$EXP/replay"
 "$PY" -m "$M.train" --dataset "$DATA" --output "$EXP/act" --action-space eef --action-representation relative
 CKPT="$EXP/act/final_model/pytorch_model.pt"
 "$PY" -m "$M.run" --checkpoint "$CKPT" --control pd_ee_delta_pose --mode step --seed 1501 --no-video --output "$EXP/step"
@@ -406,28 +425,28 @@ ACT="$EXP/act"
 M=examples.simBenchmarks.ManiSkill
 "$PY" -m "$M.run" --mode step --seed 101 --episodes 32 --collect "$DATA" --no-video --output "$EXP/collect"
 "$PY" -m "$M.run" --replay "$EXP/collect/episode_0000.npz" --output "$EXP/replay"
-"$PY" -m "$M.train" --dataset "$DATA" --output "$ACT" --time-periods 512 256 128 64 32 --tcp-targets
+"$PY" -m "$M.train" --dataset "$DATA" --output "$ACT" --action-space eef --action-representation relative
 "$PY" -m "$M.run" --select-from "$ACT" --mode step --seed 401 --episodes 5 --no-video --output "$EXP/select"
 CKPT=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint"])' "$EXP/select/best_success.json")
 "$PY" -m "$M.run" --checkpoint "$CKPT" --seed 701 --episodes 20 --mode realtime_async --output "$EXP/eval"
 ```
 
-上例的训练参数适用于固定节奏的 Panda 抓放。省略这些可选参数仍训练原始增量动作模型。读取权重时会从同目录配置恢复对应的输入和控制方式。
+上例学习完整末端相对位姿。省略动作空间时直接学习原生控制器指令。默认只输入当前图像和指定时刻的本体状态。训练集需带有 `meta/starvla.json`，转换物理动作时还需要 `robot_spec`。旧数据缺少这些信息时从原始录制重新导出。
 
-- `--time-periods` 给每个控制步加入正弦和余弦特征，周期单位是控制步。每个回合从 0 开始。节奏变化或任务中途暂停时需要重新验证。
-- 旧版配方在未指定 `--action-space` 时，用 `--action-representation` 选择动作表示。默认 `native` 直接学习示范里的控制指令。Panda 还支持下列两种 TCP 目标表示，均要求 `latest` 对齐和标准的 `pd_ee_delta_pose` 控制器。两者均保留原旋转增量和夹爪指令，只改变平移标签。
-  - `absolute` 预测每个控制步的目标位置，单位为米。旧选项 `--tcp-targets` 等价，原训练断点续训时沿用原命令。
-  - `relative` 预测相对动作块起点的目标偏移。将上例中的 `--tcp-targets` 替换为 `--action-representation relative` 并使用新输出目录。假设该块从第 t 步开始，第 k 项平移标签为 `实际 TCP[t+k] + 0.1 × 示范归一化平移[t+k] − 实际 TCP[t]`。每个窗口单独取原点，只在训练窗口计算平移统计量。
-  - 推理时用请求发起时的本体位置还原整块相对预测，绝对目标进入动作队列。过期丢帧不会改变该块的原点。执行每个目标时才用最新 TCP 位置换算并限幅。
-- 使用双相机和完整本体状态训练相对动作时，可加 `--anchor-noise-mm 15`。对每个训练窗口独立采样一个三维高斯偏移，每轴标准差 15 mm。给网络的 TCP 读数加上偏移，同时从整个动作块的平移标签中减去相同偏移，使还原的物理目标保持不变。图像、关节、姿态、夹爪和时间特征保持原值。这种增强模拟本体读数误差，不等同于真实偏移后的物理轨迹。默认值 0，验证和部署均不加扰动。
-- [固定节奏双相机抓放对照](../../../docs/lab/experiments/maniskill-panda-act.md#相对动作的闭环纠偏)保留上例时间编码，将 `--tcp-targets` 换成 `--action-representation relative --anchor-noise-mm 15`，每 6 步刷新。训练使用新目录，测试指定 `checkpoints/steps_2000_pytorch_model.pt` 即可复测这次筛选出的权重。
-- 如需复现红块专项实验，在上述训练命令末尾追加 `--initial-red-view wrist`，换用新的输出目录。网络使用首帧腕部图像中红色区域的加权重心替代本体状态输入，仍接收当前双视角图像和时间特征。控制器照常读取本体反馈。该选项需要首帧有单个清晰红色目标。其他任务优先使用通用配方。
+### 可选实验与历史结果
+
+- `--time-periods 512 256 128 64 32` 加入按控制步计的周期特征，每个回合从零开始。
+- 复现旧 Panda 平移实验时，将上面训练命令中的动作空间和表示一起换成 `--legacy-tcp relative` 或 `--legacy-tcp absolute`。限 `latest` 对齐和标准 `pd_ee_delta_pose`。只改变 XYZ，保留原旋转增量和夹爪。历史命令的 `--tcp-targets` 对应 `--legacy-tcp absolute`。
+- 仅在 `--legacy-tcp relative` 下可以另加 `--anchor-noise-mm 15`。训练时给 TCP 读数加上采样偏移，同时从整块标签减去同一偏移。验证、部署和归一化统计使用未扰动的读数。
+- [历史专项实验](../../../docs/lab/experiments/maniskill-panda-act.md#相对动作的闭环纠偏)还可在旧平移标签和时间编码下用 `--initial-red-view wrist`，以首帧红色参照代替网络本体输入。每次重置重新计算，不能与原点扰动同用。
+
+### 数据和权重
 
 - 例中的回放假设第一条轨迹通过验证。数据按 50 Hz 控制步保存实际动作，20 Hz 双相机复用最近可用帧。LeRobot v3 的标准时间戳对应控制步，`timing` 是相对回合起点的拍摄、可用、观测和动作生效时刻（秒），首帧可为负。步进采集的耗时不能作为真实延迟使用。
 - 训练配方见 [act.yaml](configs/act.yaml)。使用 LeRobot 读取表格与分片信息，按顺序解码各路视频并驻留 CPU 内存。适用于小数据集，32 条 300 步示范约需 2.7 GiB 图像缓存。默认单进程取样，可用 `--workers` 调整。按回合划分，训练窗口不跨回合。预训练 ResNet18 使用 ImageNet 归一化，状态和动作只用训练回合的统计量，标准差下限为 0.01。推理自动反归一化动作。首次训练需在 Torch 缓存中准备官方 ResNet18 权重或允许下载。
-- 训练复用 StarVLA 的 VLATrainer、Accelerate 和训练状态管理。完整配置及切分、统计量见 `config.yaml`。训练总损失、L1 和 KL 见 `metrics.jsonl`。验证在推理模式下计算留出集归一化动作 L1。最低误差权重为 `best_loss.pt`，末步权重为 `final_model/pytorch_model.pt`，加载时保留相邻的配置目录结构。旧版 `act.pt` 仍可加载。
+- 训练复用 StarVLA 的 VLATrainer、Accelerate 和训练状态管理。完整配置及切分、统计量见 `config.yaml`。训练总损失、L1 和 KL 见 `metrics.jsonl`。验证在推理模式下计算留出集归一化动作 L1。最低误差权重为 `best_loss.pt`，末步权重为 `final_model/pytorch_model.pt`，加载时保留相邻的配置目录结构。缺少可辨识动作配置的初版单文件 `act.pt` 需要重新训练。缺少独立训练配置或控制器元数据的早期 `act.pt` 不再加载，请用当前配方重新训练。
 - 续训使用原始训练命令附加 `--resume`，保留原定总步数。可用 `--stop-after N` 提前保存并退出，恢复时去掉该参数。只有 `checkpoints/steps_*_state/complete.json` 已发布的断点才能恢复。不要同时写入同一实验。
-- `--select-from` 用相同验证种子比较周期权重与最低 L1 权重，成功数相同时优先验证 L1 较低者。只在独立测试种子上报告最终成绩。测试同一权重时建议分别跑 step 与 realtime_async。关节模式训练和评测须使用对应控制器及动作长度。
+- `--select-from` 用相同验证种子比较周期权重与最低 L1 权重，成功数相同时优先验证 L1 较低者。总配置记录 `select_from`，每个 `step_*/config.json` 记录实际评测的 `checkpoint`。只在独立测试种子上报告最终成绩。测试同一权重时建议分别跑 step 与 realtime_async。关节模式训练和评测须使用对应控制器及动作长度。
 
 ## 产物与复核
 
@@ -437,20 +456,21 @@ CKPT=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint
 
 - `control` 中的 `observed`、`issued`、`applied`、`end` 分别记录观测就绪、选出动作、该动作对应的第一个物理步即将开始、控制周期计算完成的时刻。此前版本的 `applied` 对应现在的 `issued`。新采集的 LeRobot 数据仍保留原有字段，跨版本分析时注意 `applied_s` 的含义变化。
 - `physics_late_ms` 是物理步结束超过截止时间的时长，`action_late_ms` 是动作首个物理步相对计划开始时间的延迟。准时计为零。两者分别统计 p50、p95、p99 和最大值。
-- `camera` 中的 `captured`、`rendered`、`available` 分别记录开始取快照、写完共享内存、主进程拿到图像的时刻。`render_ms` 与 `camera_ms` 均从开始取快照计时，分别到后两个时刻为止，排除首帧。用 `frame_tick` 匹配 `camera.tick` 再计算 `observed - captured`，可以得到控制步真正使用的图像年龄。
+- `camera` 中的 `captured`、`rendered`、`available` 分别记录开始取快照、写完共享内存、主进程拿到图像的时刻。`render_ms` 与 `camera_ms` 均从开始取快照计时，分别到后两个时刻为止，排除首帧。用 `(episode_id, frame_id)` 对应 `control` 与 `camera`，检查 `frame_tick == camera.tick` 和 `available <= observed`，再计算 `observed - captured`，可以得到控制步真正使用的图像年龄。
+- `skipped_frames` 记录繁忙时跳过的请求。按 `latest` 对齐时，`state_tick` 对应控制时刻。按 `aligned` 对齐时，`state_tick == frame_tick`。控制保护始终用最新实测状态。每步分别记录 `terminated` 和 `truncated`，完成任务看 `stats.success`。
 - `delay_elapsed_ms` 为实际注入等待，`policy_ms` 为调用策略和转换输出的时间。每块只取第一次被手臂接受的控制步，`ready_to_apply_ms` 从输出校验完成计时，`infer_to_apply_ms` 从工作线程开始处理计时，均截至该步的 `applied`。这两个指标不测量关节到达目标的时间。
 - `dispatched_steps` 和 `dispatched_chunks` 统计队列下发的步数和块数。启用保护时，前者等于 `accepted_arm_targets` 与 `gripper_only_steps` 之和。若只下发了夹爪命令，日志保留原 `source` 并标记 `arm_rejected`。
 - `applied_chunks` 只计手臂至少接受了一步的块，`unused_chunks` 包括整块过期或手臂全部拒绝的已接收块，`unaccepted` 为回合结束时仍未接收的请求数。可用 `runtime.inference_stats(trace["inference"], trace["control"])` 重算。旧记录缺少拒绝标记时按非负来源统计，无法追溯未记录的拒绝。
 - 对照同步与异步时，用相同的初始种子、频率、动作块长度和推理延迟，比较 `holds`、`inference[].expired`、图像年龄和任务成功率。先确认时钟超时和跳帧情况，避免把机器负载波动当作算法差异。
 
 ```bash
-"$PY" -m pytest -q tests/test_maniskill_{runtime,integration,trajectories}.py
+"$PY" -m pytest -q tests/test_maniskill_*.py
 
 # 已准备好规划环境和 PiPER X 资产的仿真机，还可验证官方录制、重放与转换。
-STARVLA_TEST_PHYSICS=1 STARVLA_TEST_PLANNER=1 "$PY" -m pytest -q tests/test_maniskill_{runtime,integration,trajectories}.py
+STARVLA_TEST_PHYSICS=1 STARVLA_TEST_PLANNER=1 "$PY" -m pytest -q tests/test_maniskill_*.py
 
 # 需要已安装的 PiPER X 资产和仿真机。隔离调度因素，三种模式复用同一组动作。
 STARVLA_TEST_PHYSICS=1 "$PY" -m pytest -q tests/test_maniskill_integration.py -k "mode_identical_physics or host_readback"
 ```
 
-物理测试比较三种配置下的控制器类名、逐步本体状态和方块位置，并验证末步成功。读回测试对两种本体运动中的前视与腕部画面做逐像素对照。实时超时、独立渲染和异步动作替换需另用 `run` 实测。
+物理测试比较三种配置下的控制器类名、逐步本体状态和方块位置，并验证末步成功。读回测试对两种本体运动中的前视与腕部画面做逐像素对照。[独立渲染与插件](../../../tests/test_maniskill_backend.py)另测双进程一致性、外部插件和示范回放。实时超时与异步动作替换另用 `run` 实测。

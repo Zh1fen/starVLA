@@ -32,6 +32,6 @@ def resolve_config(raw, overrides):
             if key not in overrides and key not in raw:
                 cfg[key] = default
         if "steps" not in overrides and "steps" not in raw:
-            spec = ms.registry(cfg.get("modules", []))[0].get(cfg["env_id"])
+            spec = ms.load_registry(cfg.get("modules", []))[0].get(cfg["env_id"])
             cfg["steps"] = (spec.max_episode_steps if spec else None) or 100
     return cfg

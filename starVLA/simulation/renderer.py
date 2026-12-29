@@ -1,89 +1,33 @@
-"""多相机共用一块帧缓冲，管道只传小型状态与完成通知。"""
+"""一个在途请求、一块共享 RGB 缓冲。曝光状态保留在主进程，按回合和帧编号匹配。"""
 import multiprocessing as mp
 import traceback
+from contextlib import closing, suppress
 from time import perf_counter
 
 import numpy as np
+
+from .environment import RenderReplica, SimulationEnv
 
 
 def _views(buffer, size):
     return np.frombuffer(buffer, dtype=np.uint8).reshape(-1, size, size, 3)
 
 
-def _host_cameras(env, keys):
-    """单场景标准 RGB 使用 Vulkan 主机读回，避免 CUDA 互操作和额外同步。"""
-    if getattr(env, "obs_mode", None) != "rgb" or getattr(env, "num_envs", 0) != 1:
-        return None
-    from mani_skill.envs.sapien_env import BaseEnv
-    from mani_skill.render.shaders import PREBUILT_SHADER_CONFIGS
-    from mani_skill.sensors.camera import Camera as SensorCamera
-
-    if (env.gpu_sim_enabled or env.backend.render_backend != "sapien_cuda"
-            or type(env)._get_obs_sensor_data is not BaseEnv._get_obs_sensor_data):
-        return None
-    cameras = []
-    for key in keys:
-        sensor = env.scene.sensors[key]
-        if type(sensor) is not SensorCamera:
-            return None
-        shader = sensor.config.shader_config
-        raw = getattr(sensor.camera, "_render_cameras", ())
-        if (shader.shader_pack != "minimal" or len(raw) != 1
-                or not callable(getattr(raw[0], "get_picture", None))
-                or shader.texture_transforms.get("Color") is not
-                PREBUILT_SHADER_CONFIGS["minimal"].texture_transforms["Color"]):
-            return None
-        cameras.append(raw[0])
-    return cameras
-
-
-def _host_rgb(env, cameras, views):
-    # 与 BaseEnv 相同的可见性和拍摄时刻。minimal 的 Color 是 RGBA8，原生变换只取前三通道。
-    for obj in env._hidden_objects:
-        obj.hide_visual()
-    env.scene.update_render(update_sensors=True, update_human_render_cameras=False)
-    env.capture_sensor_data()
-    for target, camera in zip(views, cameras, strict=True):
-        rgba = camera.get_picture("Color")
-        np.copyto(target, rgba[..., :3], casting="no")
-
-
 def _render(pipe, factory, cfg, buffer):
-    import torch
-    env = None
     try:
         views = _views(buffer, cfg["size"])
-        env = factory(cfg, camera=True)
-        keys = list(cfg.get("cameras", {"front":"base_camera", "wrist":"hand_camera"}).values())
-        readback = cfg.get("rgb_readback", "auto")
-        cameras = None
-        while True:
-            packet = pipe.recv()
-            if packet is None:
-                break
-            tick, captured, snapshot, seed = packet
-            if seed is not None:
-                reset = seed if isinstance(seed, dict) else {"seed": seed}
-                env.reset(**reset)
-                # 重置可能重建相机，不能跨场景使用旧句柄。
-                cameras = None if readback == "native" else _host_cameras(env, keys)
-                if readback == "host" and not cameras:
-                    raise ValueError("此环境不支持 host 读回，请选 auto 或 native")
-            env.set_state(torch.from_numpy(snapshot))
-            if cameras:
-                _host_rgb(env, cameras, views)
-            else:
-                sensors = env._get_obs_sensor_data()
-                for target, key in zip(views, keys, strict=True):
-                    np.copyto(target, sensors[key]["rgb"][0].cpu().numpy(), casting="no")
-            pipe.send((tick, captured, perf_counter(), "host" if cameras else "native"))
+        replica: RenderReplica = factory(cfg)
+        with closing(replica):
+            while (packet := pipe.recv()) is not None:
+                token, snapshot, reset = packet
+                readback = replica.render(snapshot, reset, views)
+                pipe.send((token, perf_counter(), readback))
     except (EOFError, BrokenPipeError, ConnectionResetError):
         return
     except Exception:
-        pipe.send(traceback.format_exc())
+        with suppress(OSError):
+            pipe.send(traceback.format_exc())
     finally:
-        if env is not None:
-            env.close()
         pipe.close()
 
 
@@ -91,72 +35,123 @@ class Camera:
     def __init__(self, factory, cfg):
         if cfg.get("rgb_readback", "auto") not in ("auto", "native", "host"):
             raise ValueError("rgb_readback 仅支持 auto、native 或 host")
-        ctx = mp.get_context("spawn")
-        self.pipe, child = ctx.Pipe()
         size = cfg["size"]
-        self.seed = cfg["seed"]
-        self.buffer = ctx.RawArray("B", 3 * len(cfg.get("cameras", ("front", "wrist"))) * size * size)
-        self.views = _views(self.buffer, size)
-        self.worker = ctx.Process(target=_render, args=(child, factory, cfg, self.buffer), daemon=True)
-        self.worker.start()
-        child.close()
+        if not cfg.get("cameras") or size < 1:
+            raise ValueError("需提供相机布局和正的图像尺寸")
         self.blocking = cfg["mode"] == "step"
-        self.pending = False
-        self.latest = None
+        self.timeout = float(cfg.get("render_timeout_s", 120))
+        if not np.isfinite(self.timeout) or self.timeout <= 0:
+            raise ValueError("render_timeout_s 必须是正数")
+        self.episode = -1
+        self.pending = self.latest = None
+        ctx = mp.get_context("spawn")
+        self.buffer = ctx.RawArray("B", 3 * len(cfg["cameras"]) * size * size)
+        self.views = _views(self.buffer, size)
+        self.pipe, child = ctx.Pipe()
+        self.worker = ctx.Process(target=_render, args=(child, factory, cfg, self.buffer), daemon=True)
+        try:
+            self.worker.start()
+        except BaseException:
+            self.pipe.close()
+            raise
+        finally:
+            child.close()
+
+    @property
+    def dropped(self):
+        return len(self.skipped)
+
+    def _failed(self):
+        return RuntimeError(f"渲染进程意外退出，退出码 {self.worker.exitcode}")
 
     def receive(self, wait=False):
-        if self.pending and self.pipe.poll(120 if wait else 0):
-            self.pending = False
-            try:
-                packet = self.pipe.recv()
-            except EOFError as exc:
-                raise RuntimeError(f"渲染进程意外退出，退出码 {self.worker.exitcode}") from exc
-            if isinstance(packet, str):
-                raise RuntimeError(packet)
-            tick, captured, rendered, readback = packet
-            # 下一条请求才会触发覆写。只在新帧到达时复制，避免历史观测随缓冲区变化。
-            images = list(self.views.copy())
-            timing = dict(tick=tick, captured=captured, rendered=rendered, available=perf_counter(),
-                          readback=readback)
-            self.latest = dict(**timing, image=images)
-            self.events.append(timing)
-        elif wait and self.pending:
-            raise TimeoutError("渲染进程超时")
+        if self.pending is None:
+            if not self.worker.is_alive():
+                raise self._failed()
+            return self.latest
+        expected, captured, state = self.pending
+        remaining = self.timeout - (perf_counter() - captured)
+        if not self.pipe.poll(max(0., remaining) if wait else 0):
+            if not self.worker.is_alive():
+                raise self._failed()
+            if wait or remaining <= 0:
+                raise TimeoutError(f"渲染进程超时，等待 {expected}")
+            return self.latest
+        try:
+            packet = self.pipe.recv()
+        except (EOFError, OSError) as exc:
+            raise self._failed() from exc
+        if isinstance(packet, str):
+            raise RuntimeError(packet)
+        token, rendered, readback = packet
+        if token != expected or token[0] != self.episode:
+            raise RuntimeError(f"渲染帧错序，收到 {token}，期望 {expected}")
+        episode, frame_id, tick = token
+        images = list(self.views.copy())
+        timing = dict(episode_id=episode, frame_id=frame_id, tick=tick, captured=captured,
+                      rendered=rendered, available=perf_counter(), readback=readback)
+        self.latest = dict(**timing, image=images, camera_state=state)
+        self.events.append(timing)
+        self.pending = None
         return self.latest
 
-    def reset(self, env, seed=None):
+    def reset(self, env: SimulationEnv, reset):
         self.receive(True)
-        self.events = []
-        self.dropped = 0
+        self.episode += 1
         self.env = env
-        self.capture(0, self.seed if seed is None else seed)
+        self.frame_id = 0
+        self.latest = None
+        self.events, self.skipped = [], []
+        self.capture(0, reset)
         self.receive(True)
         if not self.blocking:
-            # 子进程创建、场景重置和图形管线预热不属于首帧的采集年龄。
-            # 从原地静止的相同场景重新取样，保留真实渲染耗时。
-            self.events.clear()
-            self.capture(0)
-        return self.receive(True)
+            # 图形管线初始化不计入首帧年龄。主场景保持静止，副本无需再次重建。
+            self.refresh_initial()
+        return self.latest
 
-    def capture(self, tick, seed=None):
+    def refresh_initial(self):
+        self.events.clear()
+        self.capture(0)
+        self.receive(True)
+
+    def capture(self, tick, reset=None):
         self.receive()
-        if self.pending:
-            self.dropped += 1
+        token = self.episode, self.frame_id, tick
+        self.frame_id += 1
+        captured = perf_counter()
+        if self.pending is not None:
+            self.skipped.append(dict(episode_id=self.episode, frame_id=token[1], tick=tick,
+                                     requested=captured, reason="busy"))
             return
-        self.pipe.send((tick, perf_counter(), self.env.get_state().cpu().numpy(), seed))
-        self.pending = True
+        state = self.env.observe().copy()
+        snapshot = self.env.capture_render_state(tick)
+        try:
+            self.pipe.send((token, snapshot, reset))
+        except OSError as exc:
+            raise self._failed() from exc
+        self.pending = token, captured, state
         if self.blocking:
             self.receive(True)
 
+    def observe(self, step, tick, alignment):
+        frame = self.receive()
+        if frame is None or frame["episode_id"] != self.episode or frame["tick"] > tick:
+            raise RuntimeError("缺少当前回合图像或试图读取未来帧")
+        current = self.env.observe()
+        aligned = alignment == "aligned"
+        return dict(frame, step=step, state=frame["camera_state"] if aligned else current,
+                    state_tick=frame["tick"] if aligned else tick, current_state=current)
+
     def close(self):
-        try:
-            if self.worker.is_alive():
-                self.pipe.send(None)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            self.pipe.close()
-            self.worker.join(timeout=10)
-            if self.worker.is_alive():
-                self.worker.terminate()
-                self.worker.join()
+        if self.pipe.closed:
+            return
+        with suppress(OSError):
+            self.pipe.send(None)
+        self.pipe.close()
+        self.worker.join(timeout=5)
+        if self.worker.is_alive():
+            self.worker.terminate()
+            self.worker.join(timeout=2)
+        if self.worker.is_alive():
+            self.worker.kill()
+            self.worker.join()

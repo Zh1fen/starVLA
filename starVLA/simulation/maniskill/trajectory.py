@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import maniskill as ms
+from .. import maniskill as ms
 
 
 def _seed(episode):
@@ -216,7 +216,8 @@ class Trajectories:
     def read(self, data, row, env, require_success=False):
         steps, seed = row["elapsed_steps"], row["episode_seed"]
         if not self.native:
-            return Episode(seed, _actions(data["actions"], env.single_action_space, steps), initial=data["initial"])
+            return Episode(seed, _actions(data["actions"], env.single_action_space, steps),
+                           options=self.recorded.get("reset_options"), initial=data["initial"])
         group = data[f"traj_{row['episode_id']}"]
         if row["control_mode"] != env.agent.control_mode:
             raise ValueError(f"示范控制器 {row['control_mode']} 与当前环境 {env.agent.control_mode} 不符")
@@ -231,7 +232,7 @@ def merge_native(paths, out):
     """在官方合并器写入前校验接口；合并后用新编号索引每条原始记录。"""
     from mani_skill.trajectory.merge_trajectory import merge_trajectories
 
-    from .recorder import output_directory
+    from ..recorder import output_directory
 
     archives = [Trajectories(p) for p in paths]
     inputs = [a.path for a in archives]
@@ -300,7 +301,7 @@ def merge_native(paths, out):
 
 def replay_official(source, cfg, make, out, *, target_control=None, rgb=False):
     """调用上游 CPU 回放与控制器转换。原文件始终只读，回放结果写入新目录。"""
-    from .recorder import output_directory
+    from ..recorder import output_directory
 
     # 上游会逐回合落盘，全部核验通过后才让输出目录可见。
     if target_control and target_control == source.rows[0].get("control_mode"):
@@ -316,7 +317,6 @@ def _replay_official(source, cfg, make, out, target_control, rgb):
     import gymnasium as gym
     from mani_skill.trajectory import replay_trajectory as official
 
-    from .recorder import native_recorder
 
     if not source.native:
         raise ValueError("官方回放需要 HDF5，NPZ 请选择 StarVLA 回放")
@@ -380,3 +380,91 @@ def _replay_official(source, cfg, make, out, target_control, rgb):
                                                      source_ids=[source.source_ids[r["episode_id"]]
                                                                  for r in source.rows]), indent=2))
     return target
+
+
+def native_recorder(env, path, kind="scripted", description="StarVLA"):
+    """单环境录制器。仅在确认成功后显式 flush，关闭时不补写未完成的轨迹。"""
+    import gymnasium as gym
+    from mani_skill.utils.wrappers.record import RecordEpisode
+
+    if any((path / ("trajectory" + suffix)).exists() for suffix in (".h5", ".json")):
+        raise FileExistsError(path)
+    wrapper = RecordEpisode
+    if isinstance(env.single_action_space, gym.spaces.Dict):
+        # ManiSkill 3.0.1 的 RecordEpisode.reset 对占位动作调用 numpy.repeat。
+        # 上游 FlattenActionSpaceWrapper 让录制器看到 Box，物理层仍收到按本体分组的动作。
+        from mani_skill.utils.wrappers.flatten import FlattenActionSpaceWrapper
+
+        class MultiArmRecorder(RecordEpisode):
+            def step(self, action):
+                if isinstance(action, dict):
+                    action = gym.spaces.flatten(self.unwrapped.single_action_space, action)
+                return super().step(action)
+
+        env = FlattenActionSpaceWrapper(env)
+        wrapper = MultiArmRecorder
+    return wrapper(env, output_dir=path, trajectory_name="trajectory", save_video=False,
+                   save_on_reset=False, record_reward=False, source_type=kind, source_desc=description)
+
+
+def restore(env, seed, initial, options=None):
+    import torch
+    env.reset(seed=seed, **({"options": deepcopy(options)} if options else {}))
+    actual = env.get_state().cpu().numpy()
+    if not np.array_equal(initial, actual):
+        env.set_state(torch.from_numpy(initial.copy()))
+        np.testing.assert_allclose(env.get_state().cpu().numpy(), initial, atol=1e-5)
+
+
+def _actor_positions(env):
+    """只比较末帧位置，不向策略公开场景真值。"""
+    actors = env.get_state_dict().get("actors", {}) if hasattr(env, "get_state_dict") else {}
+    return {k: v.cpu().numpy().reshape(-1)[:3].copy() for k, v in actors.items()}
+
+
+def verify(env, seed, initial, frames, cfg, recording=None):
+    """在原回合结束时调用。保存末态后重置，只重放动作，不逐步写回状态。"""
+    actions = np.stack([a for _, a in frames])
+    states = np.stack([obs["current_state"] for obs, _ in frames] + [ms.state(env)])
+    if not np.isfinite(actions).all() or not np.isfinite(states).all():
+        raise ValueError("轨迹出现非有限值")
+    actors = _actor_positions(env)
+    if recording is None:
+        restore(env, seed, initial, cfg.get("reset_options"))
+    else:
+        import gymnasium as gym
+        recording.reset(seed=seed, **({"options": deepcopy(cfg["reset_options"])} if cfg.get("reset_options") else {}))
+        np.testing.assert_allclose(env.get_state().cpu().numpy(), initial, atol=1e-5, rtol=0)
+    joints = cfg["qdim"]
+    ms.check_base(env, cfg)
+    replayed = [ms.state(env)[:joints].copy()]
+    with ms.guarded_ik(env, cfg=cfg) as guard:
+        for a in actions:
+            if guard:
+                guard.begin_step()
+            if recording is None:
+                success = ms.step(env, a, cfg).success
+            else:
+                *_, raw = recording.step(gym.spaces.unflatten(env.single_action_space, a))
+                success = bool(raw["success"].item()) if "success" in raw else None
+            replayed.append(ms.state(env)[:joints].copy())
+    error = float(np.max(np.abs(np.stack(replayed)-states[:, :joints])))
+    final = _actor_positions(env)
+    if actors.keys() != final.keys():
+        raise ValueError("回放末帧的物体集合与原回合不一致")
+    actor_error = float(np.max([np.abs(final[k]-v) for k, v in actors.items()], initial=0.))
+    rejected = guard.rejections if guard else 0
+    passed = success if success is not None else bool(env.evaluate()["success"].item())
+    dq = np.diff(states[:, :joints], axis=0) * cfg["control_hz"]
+    names = cfg.get("action_names", ())
+    switches = None
+    if "gripper" in names:
+        switches = (np.flatnonzero(np.diff(np.signbit(actions[:, names.index("gripper")])))+1).tolist()
+    return dict(replay_success=bool(passed) and not rejected and error < 1e-3 and actor_error < 1e-3,
+                replay_arm_rejections=rejected, replay_action_guard=dict(guard.counts) if guard else {},
+                replay_actor_max_error_m=actor_error,
+                replay_joint_max_error=error, max_joint_speed=float(np.abs(dq).max(initial=0)),
+                static_ratio=float(np.mean(np.linalg.norm(dq, axis=1)<.01)) if len(dq) else 0.,
+                gripper_switch_steps=switches,
+                mean_action_change=float(np.linalg.norm(np.diff(actions, axis=0), axis=1).sum()
+                                         / max(1, len(actions)-1)))

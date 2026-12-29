@@ -299,12 +299,15 @@ class CommandGuard:
         self.last = safe
         return safe
 
-    def command(self, target, state):
+    def command(self, target, state, *, hold=None):
         a = self.codec.control(target, state)
         if self.codec.fmt.space == "joint":
             q = self.joint_goal(a[:-1], state[:self.codec.robot.dof])
             if q is None:
-                return None
+                if hold is None:
+                    return None
+                # 仅手臂拒绝新目标，保留已解码的本步夹爪命令。
+                q = hold[:-1]
             a[:-1] = q
         else:
             safe = np.r_[np.clip(a[:3], -1., 1.), _unit_ball(a[3:6])]

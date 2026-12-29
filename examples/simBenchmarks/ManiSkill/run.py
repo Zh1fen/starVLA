@@ -8,11 +8,11 @@ from uuid import uuid4
 import yaml
 
 from starVLA.simulation import maniskill as ms
-from starVLA.simulation.collection import record_solutions, run_series
-from starVLA.simulation.evaluator import run_episode, select_checkpoint
-from starVLA.simulation.policy import controller_for, load_policy  # noqa: F401 兼容旧的评测导入路径
-from starVLA.simulation.recorder import convert_official
-from starVLA.simulation.trajectory import Trajectories, merge_native, replay_official
+from starVLA.simulation.maniskill.collection import convert_official, record_solutions, run_series, select_checkpoint
+from starVLA.simulation.evaluator import run_episode  # noqa: F401
+from starVLA.simulation.maniskill import controller_for  # noqa: F401
+from starVLA.simulation.policy import load_policy  # noqa: F401
+from starVLA.simulation.maniskill.trajectory import Trajectories, merge_native, replay_official
 
 from .configs import DEFAULT_CONFIG, config_path, resolve_config
 
@@ -132,10 +132,19 @@ def prepare(args, parser, raw):
     else:
         cfg = resolve_config(raw, overrides)
         cfg["fixed_steps"] = args.steps is not None
-    ms.registry(cfg.get("modules", ()))
-    if args.checkpoint:
-        cfg.update(policy="act_checkpoint", checkpoint=str(args.checkpoint))
-    solver = None if args.checkpoint else ms.solver(cfg["policy"])
+    ms.load_registry(cfg.get("modules", ()))
+    if args.checkpoint or args.select_from:
+        # 权重评测不使用 YAML 中的脚本专家，候选权重由筛选器逐个记录。
+        cfg.update(policy="act_checkpoint")
+        cfg.pop("checkpoint", None)
+        cfg.pop("select_from", None)
+        if args.checkpoint:
+            cfg["checkpoint"] = str(args.checkpoint)
+        else:
+            cfg["select_from"] = str(args.select_from)
+        solver = None
+    else:
+        solver = ms.solver(cfg["policy"])
     if solver and not (args.record or args.collect or args.inspect):
         parser.error("整回合示范需要 --record 或 --collect")
     if (args.target_control or args.replay_engine == "maniskill") and not (source or solver):
@@ -232,7 +241,7 @@ def main(argv=None):
             print("未提交成功示范，未创建数据集")
             return
     elif not source and convert:
-        run_series(cfg, make, out, run_episode, record=True, checkpoint=args.checkpoint)
+        run_series(cfg, make, out, record=True, checkpoint=args.checkpoint)
     if not source and (solver or convert):
         if not args.collect and not args.target_control and args.replay_engine == "starvla":
             return
@@ -249,7 +258,7 @@ def main(argv=None):
         if not args.collect and not cfg["video"]:
             print("已通过官方回放", source.path, flush=True)
             return
-    return run_series(cfg, make, out, run_episode, source=source, dataset=args.collect,
+    return run_series(cfg, make, out, source=source, dataset=args.collect,
                       record=args.record, checkpoint=args.checkpoint)
 
 

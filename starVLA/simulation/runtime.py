@@ -1,5 +1,4 @@
 """仿真时钟与按控制步编号的动作队列，无仿真器依赖。"""
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import os
 from time import perf_counter, sleep
@@ -58,34 +57,6 @@ class Clock:
             self.capture(self.ticks)
 
 
-class ObservationHistory:
-    """只缓存实际拍摄时刻的本体状态。慢相机最多占用一个在途位置。"""
-
-    def __init__(self, camera, read_state, initial, alignment):
-        if alignment not in ("latest", "aligned"):
-            raise ValueError(alignment)
-        self.camera = camera
-        self.read_state = read_state
-        self.alignment = alignment
-        self.samples = deque([(0, initial)], maxlen=32)
-
-    def capture(self, tick):
-        dropped = self.camera.dropped
-        self.camera.capture(tick)
-        if self.camera.dropped == dropped:
-            # 此时 PhysX 尚未开始下一步，图像与状态对应同一物理时刻。
-            self.samples.append((tick, self.read_state()))
-
-    def observe(self, step, tick):
-        frame = self.camera.receive()
-        current = self.read_state()
-        matched = next(state for t, state in reversed(self.samples) if t == frame["tick"])
-        aligned = self.alignment == "aligned"
-        return dict(frame, step=step, state=matched if aligned else current,
-                    state_tick=frame["tick"] if aligned else tick, current_state=current,
-                    camera_state=matched)
-
-
 def percentiles_ms(seconds):
     return dict(zip(("p50", "p95", "p99", "max"),
                     np.percentile(np.asarray(seconds)*1000, [50, 95, 99, 100]).tolist()))
@@ -118,20 +89,8 @@ def inference_stats(events, controls):
     return stats
 
 
-def _legacy_layout(cfg):
-    """兼容早期仅传控制模式的 Panda 调用。仿真入口总是传入实际控制器布局。"""
-    joint = cfg["control"] == "pd_joint_pos"
-    neutral = np.zeros(8 if joint else 7, dtype=np.float32)
-    neutral[-1] = 1.
-    keep = np.full(len(neutral), joint, dtype=bool)
-    keep[-1] = True
-    limit = np.inf if joint else 1.
-    return dict(neutral=neutral, keep=keep, low=-limit, high=limit,
-                initial_qpos=len(neutral)-1 if joint else 0)
-
-
 class Actions:
-    def __init__(self, policy, cfg, layout=None):
+    def __init__(self, policy, cfg, layout):
         self.policy = policy
         self.to_control = getattr(policy, "to_control", None)
         self.codec = getattr(policy, "codec", None)
@@ -146,15 +105,16 @@ class Actions:
         self.queue = {}
         self.pending = None
         self.next_request = 0
-        self.executor = ThreadPoolExecutor(max_workers=1)
         self.events = []
         self.requests = 0
-        self.layout = layout if layout is not None else _legacy_layout(cfg)
+        self.layout = layout
         self.hold = np.asarray(self.layout["neutral"], dtype=np.float32).copy()
         self.dim = len(self.hold)
         self.keep = np.asarray(self.layout["keep"], dtype=bool)
         if self.hold.shape != (self.dim,) or not self.dim or self.keep.shape != self.hold.shape:
             raise ValueError("动作保持掩码与初始动作必须是同长度的非空向量")
+
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="simulation-policy")
 
     def infer(self, obs):
         start = perf_counter()
@@ -189,9 +149,6 @@ class Actions:
 
     def get(self, obs):
         k = obs["step"]
-        n = self.layout.get("initial_qpos", 0)
-        if k == 0 and n:
-            self.hold[:n] = obs["state"][:n]
         if self.pending is not None and self.pending.done():
             self.accept(self.pending.result(), k)
             self.pending = None
@@ -206,12 +163,7 @@ class Actions:
         action, source = self.queue.pop(k, (self.hold.copy(), -1))
         if source >= 0 and (self.guard or self.to_control is not None):
             if self.guard:
-                command = self.guard.command(action, obs["current_state"])
-                if command is None:
-                    # 关节目标越界时，只保持上次手臂驱动目标。解码后的夹爪命令仍来自当前块。
-                    command = self.hold.copy()
-                    command[-1] = action[-1]
-                action = command
+                action = self.guard.command(action, obs["current_state"], hold=self.hold)
             else:
                 action = np.asarray(self.to_control(action, obs), dtype=np.float32)
             if action.shape != (self.dim,) or not np.isfinite(action).all():

@@ -9,7 +9,7 @@ import pytest
 from examples.simBenchmarks.ManiSkill import run
 from starVLA.simulation import maniskill as ms
 from starVLA.simulation.recorder import output_dataset
-from starVLA.simulation.trajectory import Episode, Trajectories
+from starVLA.simulation.maniskill.trajectory import Episode, Trajectories
 
 gym = pytest.importorskip("gymnasium")
 h5py = pytest.importorskip("h5py")
@@ -99,12 +99,13 @@ def test_dictionary_actions_follow_gym_order(tmp_path):
 
 def test_npz_keeps_initial_and_does_not_load_modules(tmp_path):
     path = tmp_path / "episode_0000.npz"
-    cfg = dict(env_id="Test-v1", modules=["untrusted"], policy="untrusted:factory")
+    cfg = dict(env_id="Test-v1", modules=["untrusted"], policy="untrusted:factory", reset_options=dict(version=2))
     np.savez(path, initial=np.ones((1, 3)), actions=np.zeros((2, 2)), seed=7, settings=json.dumps(cfg))
     archive = Trajectories(path)
     assert archive.settings()["policy"] == "replay" and "modules" not in archive.settings()
     with archive.open() as data:
         ep = archive.read(data, archive.rows[0], env_stub())
+        assert ep.options == {"version": 2}
         np.testing.assert_array_equal(ep.initial, np.ones((1, 3)))
 
 
@@ -121,8 +122,8 @@ def test_incomplete_dataset_is_never_published(tmp_path):
 
 
 def test_solver_and_controller_names_are_distinct(monkeypatch):
-    monkeypatch.setattr(ms, "_SOLVERS", {})
-    monkeypatch.setattr(ms, "_POLICIES", {})
+    monkeypatch.setattr(ms.registry, "_SOLVERS", {})
+    monkeypatch.setattr(ms.registry, "_POLICIES", {})
 
     @ms.register_solver("new_demo")
     def builder(env, cfg):
@@ -249,7 +250,7 @@ def test_native_defaults_and_reset_seed_fallback(tmp_path):
 def test_multiarm_flatten_follows_environment_order():
     from collections import OrderedDict
 
-    from starVLA.simulation.trajectory import _actions
+    from starVLA.simulation.maniskill.trajectory import _actions
 
     space = gym.spaces.Dict(OrderedDict([("right", gym.spaces.Box(-1, 1, shape=(1,))),
                                          ("left", gym.spaces.Box(-1, 1, shape=(2,)))]))
@@ -304,7 +305,7 @@ def test_official_motionplan_replay_and_dataset(tmp_path):
 def test_dual_arm_actions_roundtrip(tmp_path):
     """两个手臂同型号，在第一条机械臂施加动作，检查动作排序和完整的两臂参考状态。"""
     from examples.simBenchmarks.ManiSkill import tasks
-    from starVLA.simulation.recorder import native_recorder
+    from starVLA.simulation.maniskill.trajectory import native_recorder
 
     cfg = run.resolve_config(dict(env_id="TwoRobotStackCube-v1", size=96), {})
     env = tasks.make(cfg)
@@ -381,12 +382,20 @@ def test_checkpoint_recording_overrides_yaml_expert(tmp_path):
     assert solver is None and source is None
 
 
+def test_checkpoint_selection_overrides_yaml_expert():
+    parser = run.build_parser()
+    args = parser.parse_args(["--select-from", "experiment"])
+    cfg, source, solver = run.prepare(args, parser, {"policy": "feedback", "checkpoint": "stale.pt"})
+    assert cfg["policy"] == "act_checkpoint" and cfg["select_from"] == "experiment"
+    assert "checkpoint" not in cfg and solver is None and source is None
+
+
 @pytest.mark.parametrize("record", [False, True])
 @pytest.mark.parametrize("fault", ["none", "ik", "early_ik", "joint", "actor"])
 def test_verify_terminal_state_and_ik(monkeypatch, record, fault):
     """任务成功也不能掩盖末步拒绝、手臂偏离或物体滑移。"""
     import torch
-    from starVLA.simulation import evaluator
+    from starVLA.simulation.maniskill import trajectory
     from starVLA.simulation.robot.action import describe
     from starVLA.simulation.robot.embodiment import embodiment
 
@@ -426,7 +435,7 @@ def test_verify_terminal_state_and_ik(monkeypatch, record, fault):
     monkeypatch.setattr(ms, "check_base", lambda *_: None)
     monkeypatch.setattr(ms, "state", lambda env: env.q)
     frames = [(dict(current_state=env.q.copy()), np.zeros(7)) for _ in range(2)]
-    result = evaluator.verify(env, 0, env.q.copy(), frames, cfg, recording=env if record else None)
+    result = trajectory.verify(env, 0, env.q.copy(), frames, cfg, recording=env if record else None)
     assert result["replay_success"] is (fault == "none")
     assert result["replay_arm_rejections"] == int(fault in ("early_ik", "ik"))
     assert result["replay_joint_max_error"] == pytest.approx(.01 if fault == "joint" else 0.)
@@ -436,7 +445,7 @@ def test_verify_terminal_state_and_ik(monkeypatch, record, fault):
 @pytest.mark.parametrize("fault", ["none", "ik", "action"])
 def test_official_same_control_is_guarded_and_atomic(tmp_path, monkeypatch, fault):
     from mani_skill.trajectory import replay_trajectory as official
-    from starVLA.simulation import recorder, trajectory
+    from starVLA.simulation.maniskill import trajectory
     from starVLA.simulation.robot.action import describe
     from starVLA.simulation.robot.embodiment import embodiment
 
@@ -475,7 +484,7 @@ def test_official_same_control_is_guarded_and_atomic(tmp_path, monkeypatch, faul
         return SimpleNamespace(successful_replays=1)
 
     monkeypatch.setattr(ms, "configure", lambda *_: None)
-    monkeypatch.setattr(recorder, "native_recorder", record)
+    monkeypatch.setattr(trajectory, "native_recorder", record)
     monkeypatch.setattr(official, "replay_cpu_sim", play)
     if fault == "none":
         out.mkdir()  # 旧的 Phase 1 复录脚本会预建空目录。

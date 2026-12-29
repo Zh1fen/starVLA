@@ -94,7 +94,7 @@ def test_multi_agent_unflatten():
         return None, None, np.array([True]), np.array([False]), {"success": np.array([True])}
     result = ms.step(SimpleNamespace(single_action_space=spaces, step=step), np.arange(5)/10,
                      {"env_id": "TwoRobotStackCube-v1"})
-    assert result == {"success": True, "done": True}
+    assert result.success and result.done and result.terminated and not result.truncated
 
 
 def test_piper_x_vertical_ik_against_urdf():
@@ -145,7 +145,7 @@ def test_piper_x_registered():
 
 def test_policy_plugin_and_legacy_path(monkeypatch):
     from examples.simBenchmarks.ManiSkill.run import controller_for
-    monkeypatch.setattr(ms, "_POLICIES", {})
+    monkeypatch.setattr(ms.registry, "_POLICIES", {})
 
     @ms.register_policy("test_pick")
     def build(env, cfg):
@@ -172,7 +172,8 @@ def test_fixed_horizon_requires_task_opt_in_and_advances_elapsed_steps():
     env = SimpleNamespace(starvla_fixed_horizon=True, _elapsed_steps=0)
     events = []
     env._step_action = events.append
-    assert ms.step(env, 3, {"stop_on_done": False}) == {}
+    result = ms.step(env, 3, {"stop_on_done": False})
+    assert result.success is None and not result.done
     assert events == [3] and env._elapsed_steps == 1
 
 
@@ -317,7 +318,7 @@ def test_published_gallery_presets_match_registered_tabletop():
 @pytest.mark.parametrize("name", ["panda", "piper_x"])
 def test_host_readback_matches_native_rgb(name):
     from examples.simBenchmarks.ManiSkill import tasks, run
-    from starVLA.simulation.renderer import _host_cameras, _host_rgb
+    from starVLA.simulation.maniskill.rendering import _host_cameras, _host_rgb
 
     raw = yaml.safe_load((CONFIG_DIR / f"{name}.yaml").read_text(encoding="utf-8"))
     cfg = resolve_config(raw, {"mode": "step"})
@@ -354,7 +355,7 @@ def test_host_readback_matches_native_rgb(name):
 
 
 def test_policy_time_features_reset_and_match_batch():
-    from starVLA.simulation.policy import time_state
+    from starVLA.simulation.policy.legacy import time_state
     states = np.ones((4, 16), dtype=np.float32)
     times = [0, 1, 0, 1]
     periods = [512., 128., 32.]
@@ -370,7 +371,7 @@ def test_policy_time_features_reset_and_match_batch():
 
 
 def test_tcp_conversion_uses_actual_application_state_and_preserves_hold():
-    from starVLA.simulation.policy import tcp_targets, tcp_control
+    from starVLA.simulation.policy.legacy import tcp_targets, tcp_control
     x = np.zeros(16, np.float32)
     x[9:12] = [.05, .12, .2]
     u = np.array([.3, -.2, .1, .2, .4, -.1, -1.], np.float32)
@@ -380,7 +381,8 @@ def test_tcp_conversion_uses_actual_application_state_and_preserves_hold():
         return np.stack([target, target])
     policy.to_control = tcp_control
     cfg = dict(mode="step", delay_ms=0, horizon=2, refresh=3, control="pd_ee_delta_pose")
-    actions = Actions(policy, cfg)
+    layout = dict(neutral=[0.]*6 + [1.], keep=[False]*6 + [True], low=-1., high=1.)
+    actions = Actions(policy, cfg, layout)
     try:
         np.testing.assert_allclose(actions.get(dict(step=0, current_state=x))[0], u, atol=2e-7)
         moved = x.copy()
@@ -396,7 +398,7 @@ def test_tcp_conversion_uses_actual_application_state_and_preserves_hold():
 
 
 def test_initial_red_centroid_and_controller_guards():
-    from starVLA.simulation.policy import check_tcp_layout, red_centroid
+    from starVLA.simulation.policy.legacy import check_tcp_layout, red_centroid
     frame = np.zeros((12, 20, 3), np.uint8)
     frame[4:7, 11:14, 0] = 255
     frame[:3, :, 1] = 255
@@ -414,7 +416,7 @@ def test_initial_red_centroid_and_controller_guards():
 
 
 def test_relative_tcp_chunk_anchor_and_legacy_modes():
-    from starVLA.simulation.policy import action_representation, relative_tcp_chunk, tcp_targets
+    from starVLA.simulation.policy.legacy import action_representation, relative_tcp_chunk, tcp_targets
 
     assert action_representation({}) == "native"
     assert action_representation(dict(tcp_targets=True)) == "absolute"
@@ -438,7 +440,7 @@ def test_relative_tcp_chunk_anchor_and_legacy_modes():
 
 
 def test_relative_tcp_late_block_keeps_original_origin():
-    from starVLA.simulation.policy import relative_tcp_chunk, tcp_control
+    from starVLA.simulation.policy.legacy import relative_tcp_chunk, tcp_control
 
     def predict(obs):
         rel = np.zeros((3, 7), np.float32)
@@ -448,7 +450,8 @@ def test_relative_tcp_late_block_keeps_original_origin():
 
     predict.to_control = tcp_control
     cfg = dict(mode="realtime_async", delay_ms=0, horizon=3, refresh=3, control="pd_ee_delta_pose")
-    actions = Actions(predict, cfg)
+    layout = dict(neutral=[0.]*6 + [1.], keep=[False]*6 + [True], low=-1., high=1.)
+    actions = Actions(predict, cfg, layout)
     try:
         obs = np.zeros(16, np.float32)
         obs[9] = .10
@@ -465,7 +468,7 @@ def test_relative_tcp_late_block_keeps_original_origin():
 
 
 def test_anchor_noise_preserves_entire_physical_chunk():
-    from examples.simBenchmarks.ManiSkill.train import perturb_anchor
+    from starVLA.simulation.policy.legacy import perturb_anchor
 
     rng = np.random.default_rng(1)
     state = rng.normal(size=26).astype(np.float32)
@@ -560,3 +563,130 @@ def test_native_record_episode_and_rgb_replay(tmp_path):
         assert reader["traj_0/success"][-1]
     for name in ["front", "wrist"]:
         assert list((ds/"videos"/f"observation.images.{name}").rglob("*.mp4"))
+
+
+def test_optional_features_reset_and_match_training():
+    from starVLA.simulation.policy.legacy import ObservationFeatures
+
+    blank = np.zeros((10, 10, 3), np.uint8)
+    left, right = blank.copy(), blank.copy()
+    left[1, 2, 0], right[5, 7, 0] = 255, 255
+    views = [np.stack([left, blank, right, blank]), np.stack([right, blank, left, blank])]
+    x = np.ones((4, 16), np.float32)
+    cfg = dict(initial_red_view="tool", time_periods=[10.])
+    features = ObservationFeatures(cfg, ["fixed", "tool"])
+    training = features.training(x, views, [(0, 2), (2, 4)], np.array([0, 0, 1, 1]))
+    for i in range(4):
+        obs = dict(step=i % 2, episode_id=i // 2, image=[v[i] for v in views])
+        np.testing.assert_array_equal(features.online(x[i], obs), training[i])
+    with pytest.raises(ValueError, match="当前回合"):
+        features.online(x[0], dict(obs, episode_id=99))
+    features.reset()
+    with pytest.raises(ValueError, match="当前回合"):
+        features.online(x[0], obs)
+    changed = ObservationFeatures(cfg, ["tool", "fixed"])
+    np.testing.assert_allclose(changed.online(x[0], dict(step=0, image=[left, right]))[:2], [.2, .1])
+    with pytest.raises(ValueError, match="参照相机"):
+        ObservationFeatures(cfg, ["fixed"])
+    with pytest.raises(ValueError, match="红色"):
+        changed.online(x[0], dict(step=0, image=[blank, blank]))
+
+
+@pytest.mark.parametrize("uid,dim,command_dim", [("panda_wristcam", 16, 8), ("piper_x", 15, 7)])
+def test_default_act_uses_only_images_and_proprioception(tmp_path, monkeypatch, uid, dim, command_dim):
+    import sys
+    import torch
+    from omegaconf import OmegaConf
+    from starVLA.simulation.policy import load_policy
+
+    calls = []
+
+    class Model:
+        def __init__(self, cfg):
+            assert cfg.framework.state_dim == dim
+
+        def load_state_dict(self, weights, strict):
+            assert strict
+
+        def to(self, device):
+            return self
+
+        def eval(self):
+            return self
+
+        def predict_action(self, examples):
+            calls.append(examples[0])
+            return dict(normalized_actions=np.zeros((1, 3, command_dim), np.float32))
+
+    monkeypatch.setitem(sys.modules, "starVLA.model.framework.VM4A.ACT", SimpleNamespace(ACT=Model))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    cameras = {"side": "lab_camera", "inside": "tool_camera"}
+    env = dict(robot_type=uid, actual_control="pd_joint_pos", control_hz=50,
+               state_names=[f"s{i}" for i in range(dim)], action_names=[f"a{i}" for i in range(command_dim)],
+               cameras=cameras, horizon=3, size=32, alignment="latest")
+    framework = dict(chunk_size=3, state_dim=dim, action_dim=command_dim, image_keys=list(cameras),
+                     image_size=[32, 32])
+    stats = {k: dict(mean=[0.]*n, std=[1.]*n) for k, n in [("action", command_dim), ("state", dim)]}
+    data = dict(simulation=env, alignment="latest", fps=50, stats=stats)
+    checkpoint = tmp_path / "model.pt"
+    torch.save({}, checkpoint)
+    with pytest.raises(ValueError, match="重新训练"):
+        load_policy(checkpoint, env)
+    cfg = OmegaConf.create(dict(framework=framework, datasets=dict(vla_data=data)))
+    OmegaConf.save(cfg, tmp_path / "config.yaml")
+    fn = load_policy(checkpoint, env)
+    blue = np.full((32, 32, 3), [0, 0, 231], dtype=np.uint8)
+    images = [blue, np.zeros_like(blue)]
+    state = np.arange(dim, dtype=np.float32)
+    # 仅传实测状态和两张无红色图像。无时间戳、时步、任务字段或物体真值。
+    assert fn(dict(state=state, image=images)).shape == (3, command_dim)
+    assert list(calls[0]) == ["image", "state"] and len(calls[0]["image"]) == 2
+    np.testing.assert_array_equal(calls[0]["state"], state)
+    np.testing.assert_array_equal(calls[0]["image"], images)
+    with pytest.raises(ValueError, match="相机顺序"):
+        load_policy(checkpoint, dict(env, cameras=dict(reversed(cameras.items()))))
+    with pytest.raises(ValueError, match="state_names"):
+        load_policy(checkpoint, dict(env, state_names=env["state_names"][::-1]))
+    del cfg.datasets.vla_data.simulation
+    OmegaConf.save(cfg, tmp_path / "config.yaml")
+    with pytest.raises(ValueError, match="重新训练"):
+        load_policy(checkpoint, env)
+
+
+def test_training_requires_an_unambiguous_physical_space():
+    from examples.simBenchmarks.ManiSkill.train import select_actions
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create({})
+    with pytest.raises(ValueError, match="--action-space"):
+        select_actions(cfg, representation="relative")
+    select_actions(cfg, legacy_tcp="relative")
+    assert cfg.action_representation == "relative" and "action" not in cfg
+    select_actions(cfg, space="eef", representation="relative")
+    assert cfg.action.space == "eef" and cfg.action.representation == "relative"
+    assert "action_representation" not in cfg
+    select_actions(cfg, representation="absolute")
+    assert cfg.action.representation == "absolute"
+    with pytest.raises(ValueError, match="--legacy-tcp"):
+        select_actions(cfg, legacy_tcp="absolute")
+    with pytest.raises(ValueError, match="absolute"):
+        select_actions(cfg, representation="native")
+
+
+def test_inherited_fast_path_requires_explicit_opt_in():
+    import gymnasium as gym
+
+    class Base:
+        starvla_fixed_horizon = True
+
+        def _step_action(self, action):
+            pytest.fail("子任务未声明快速路径")
+
+    class Child(Base):
+        single_action_space = gym.spaces.Box(-1., 1., (2,))
+
+        def step(self, action):
+            return None, None, np.array(False), np.array(True), {"success": np.array(False)}
+
+    result = ms.step(Child(), np.zeros(2, np.float32), dict(stop_on_done=False))
+    assert result.truncated and not result.terminated and not result.success

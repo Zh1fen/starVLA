@@ -7,15 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from examples.simBenchmarks.ManiSkill.configs import CONFIG_DIR, config_path
-from starVLA.simulation.policy import (
-    action_representation,
-    check_tcp_layout,
-    normalize,
-    red_centroid,
-    relative_tcp_chunk,
-    tcp_targets,
-    time_state,
-)
+from starVLA.simulation.policy import legacy, normalize
 
 
 def episode_split(bounds, horizon, fraction, seed):
@@ -66,21 +58,13 @@ def read_view(data, key, size):
     return images
 
 
-def perturb_anchor(state, action, offset, state_scale, action_scale):
-    """状态和标签已归一化。原点平移 offset 米，补偿整块相对标签以保持物理目标不变。"""
-    x, a = state.copy(), action.copy()
-    x[9:12] += offset / state_scale
-    a[:, :3] -= offset / action_scale
-    return x, a
-
-
 def check_dataset_layout(data, meta, fps):
     """新导出每个状态列都有名称。仅兼容本体和控制器布局已验证的旧无名列。"""
-    from starVLA.simulation import maniskill as ms
+    from starVLA.simulation.robot.embodiment import check_guard_version, validate_layout
     from starVLA.simulation.robot.action import target_names
 
-    ms.validate_layout(meta)
-    ms.check_guard_version(meta)
+    validate_layout(meta)
+    check_guard_version(meta)
     features = data.meta.features
     expected = meta["state_names"]
     if (meta["robot_type"] != data.meta.info["robot_type"] or fps != meta["control_hz"]
@@ -90,11 +74,11 @@ def check_dataset_layout(data, meta, fps):
     keys = ("observation.current_state", "observation.camera_state")
     if any(key not in features for key in keys):
         raise ValueError("完整状态示范需要控制时和相机曝光时两列状态")
-    legacy = all(features[key].get("names") is None for key in keys)
+    unnamed = all(features[key].get("names") is None for key in keys)
     for key in keys:
         feature = features[key]
         shape = tuple(feature.get("shape", (len(expected),)))
-        if shape != (len(expected),) or (not legacy and feature.get("names") != expected):
+        if shape != (len(expected),) or (not unnamed and feature.get("names") != expected):
             raise ValueError(f"{key} 与本体状态顺序或维度不一致")
     if ("controller.target" in features
             and features["controller.target"].get("names") != target_names(meta["robot_spec"])):
@@ -107,8 +91,7 @@ def physical_targets(data, cfg, columns, bounds, anchors):
 
     from omegaconf import OmegaConf
 
-    from starVLA.simulation.robot.action import ActionCodec, ActionFormat, describe, native_targets
-    from starVLA.simulation.robot.embodiment import embodiment
+    from starVLA.simulation.robot.action import ActionCodec, ActionFormat, native_targets
 
     d = cfg.datasets.vla_data
     if (not d.get("simulation") or d.simulation.get("observation") == "qpos"
@@ -117,27 +100,9 @@ def physical_targets(data, cfg, columns, bounds, anchors):
     if any(d.get(k) for k in ("initial_red_view", "anchor_noise_mm", "tcp_targets", "action_representation")):
         raise ValueError("版本化动作不能混用旧版 TCP 标签、参照或原点扰动")
     meta = OmegaConf.to_container(d.simulation, resolve=True)
-    uid, mode = meta["robot_type"], meta["actual_control"]
     spec = meta.get("robot_spec")
-    if spec is None:
-        # Phase 0 两份固定基座示范没有版本字段，只识别已核对过的任务及字段。
-        joints = [f"joint_{i+1}" for i in range(meta["qdim"])]
-        if (uid, meta["env_id"], mode) == ("panda_wristcam", "StarVLA-PickPlace-v1", "pd_ee_delta_pose"):
-            base_x = -.615
-            actions = ["dx", "dy", "dz", "drx", "dry", "drz", "gripper"]
-            joints[-2:] = ["finger_l", "finger_r"]
-        elif (uid, meta["env_id"], mode) == ("piper_x", "StarVLA-Tabletop-v1", "pd_joint_pos"):
-            base_x = -.38
-            actions = [f"arm_{i}" for i in range(6)] + ["gripper_0"]
-        else:
-            raise ValueError("旧示范缺少本体描述，请使用当前版本回放导出")
-        if meta["action_names"] != actions or meta["state_names"] != joints + [
-                "tcp_x", "tcp_y", "tcp_z", "qw", "qx", "qy", "qz"]:
-            raise ValueError("旧示范字段与已验证的 Phase 0 布局不符")
-        spec = describe(embodiment(uid), mode, d.fps, [base_x, 0, 0, 1, 0, 0, 0])
-        meta["robot_spec"] = spec
-        d.simulation.robot_spec = spec
-        d.simulation.robot_spec_source = "phase0"
+    if not spec:
+        raise ValueError("示范缺少本体描述，请用当前版本从原生轨迹 --replay 并 --collect 后训练")
     check_dataset_layout(data, meta, d.fps)
     fmt = ActionFormat(**d.action)
     d.action = asdict(fmt)
@@ -207,19 +172,24 @@ class Demonstrations:
             raise ValueError("示范解码器要求方形 RGB 图像")
         f.image_size = [h, w]
         meta = root/"meta"/"starvla.json"
-        if meta.exists():
-            simulation = json.loads(meta.read_text())
-            d.simulation = simulation
-            if d.simulation.get("observation") == "qpos":
-                if d.alignment != "latest" or action_representation(d) != "native" or d.get("initial_red_view"):
-                    raise ValueError("官方格式只有同步 qpos 和原生动作，其他配方请使用 StarVLA 格式")
-                if f.state_dim != d.simulation.qdim or set(f.image_keys) != set(d.simulation.native_cameras):
-                    raise ValueError("官方格式的本体维度或传感器与环境不符")
-            elif "action" not in d and "robot_spec" in d.simulation:
-                check_dataset_layout(data, simulation, d.fps)
+        if not meta.is_file():
+            raise ValueError("缺少 meta/starvla.json，请从原生轨迹重新导出 LeRobot 数据集")
+        simulation = json.loads(meta.read_text())
+        d.simulation = simulation
+        if d.simulation.get("observation") == "qpos":
+            if d.alignment != "latest" or legacy.action_representation(d) != "native" or d.get("initial_red_view"):
+                raise ValueError("官方格式只有同步 qpos 和原生动作，其他配方请使用 StarVLA 格式")
+            if f.state_dim != d.simulation.qdim or set(f.image_keys) != set(d.simulation.native_cameras):
+                raise ValueError("官方格式的本体维度或传感器与环境不符")
+        elif "action" not in d and "robot_spec" in d.simulation:
+            check_dataset_layout(data, simulation, d.fps)
         key = "observation.camera_state" if d.alignment == "aligned" else "observation.current_state"
-        if key not in data.meta.features and d.alignment == "latest":
-            key = "observation.state"  # 旧版示范
+        if d.simulation.get("observation") == "qpos":
+            key = "observation.state"
+        elif list(d.simulation.cameras) != list(f.image_keys):
+            raise ValueError("示范图像顺序与仿真相机布局不一致")
+        if key not in data.meta.features:
+            raise ValueError(f"缺少 {key}，请重新导出当前格式的示范")
         fields = [key, "action", "episode_index"]
         if "action" in d:
             for field in ("observation.current_state", "controller.target", "observation.gripper_width"):
@@ -232,30 +202,19 @@ class Demonstrations:
         x, a = columns[key], columns["action"]
         if not np.isfinite(x).all() or not np.isfinite(a).all():
             raise ValueError("数据集中存在非有限值")
-        mode = action_representation(d)
+        mode = legacy.action_representation(d)
         self.codec = None
         if "action" in d:
             self.codec, a = physical_targets(data, cfg, columns, bounds, x)
         elif mode != "native":
-            features = data.meta.features
-            check_tcp_layout(features["observation.state"].get("names"), features["action"].get("names"),
-                             data.meta.info.get("robot_type"), d.alignment)
-            if "simulation" in d and d.simulation.actual_control != "pd_ee_delta_pose":
-                raise ValueError("末端目标训练需要 pd_ee_delta_pose 示范")
-            a = tcp_targets(x, a)
-        self.anchors = x if self.codec else (x[:, 9:12].copy() if mode == "relative" else None)
+            a = legacy.training_targets(data, d, x, a)
+        self.anchors = x if self.codec else (legacy.tcp_anchor(x) if mode == "relative" else None)
         self.images = [read_view(data, "observation.images."+k, f.image_size[0]) for k in f.image_keys]
-        if d.get("initial_red_view"):
-            if d.initial_red_view not in f.image_keys or not d.get("time_periods") or mode == "native":
-                raise ValueError("首帧红色参照需要有效相机、时间编码和末端目标")
-            images = self.images[list(f.image_keys).index(d.initial_red_view)]
-            # 本体状态仍用于控制器反馈，网络条件改用首帧图像特征，避免只拟合专家手臂位置。
-            refs = np.stack([red_centroid(images[start]) for start, end in bounds])
-            x = refs[columns["episode_index"]]
-        if d.get("time_periods"):
-            steps = np.concatenate([np.arange(end-start) for start, end in bounds])
-            x = time_state(x, steps, d.time_periods)
-            f.state_dim = x.shape[1]
+        aux = legacy.ObservationFeatures(d, f.image_keys)
+        if aux.view and (not aux.periods or mode == "native"):
+            raise ValueError("首帧红色参照需要时间编码和旧版末端目标")
+        x = aux.training(x, self.images, bounds, columns["episode_index"])
+        f.state_dim = x.shape[1]
         action_stats = stats(a[rows])
         if self.codec:
             action_stats = window_stats(self.codec, a, self.anchors, self.train, self.horizon)
@@ -263,7 +222,7 @@ class Demonstrations:
             # 平移依赖窗口起点。只在训练窗口估计其统计量，其余四维保持原配方。
             starts = np.asarray(self.train)
             indices = starts[:, None] + np.arange(self.horizon)
-            xyz = relative_tcp_chunk(a[indices, :3], self.anchors[starts])
+            xyz = legacy.relative_tcp_chunk(a[indices, :3], self.anchors[starts])
             position_stats = stats(xyz.reshape(-1, 3))
             for k in ("mean", "std"):
                 action_stats[k][:3] = position_stats[k]
@@ -278,7 +237,7 @@ class Demonstrations:
                 raise ValueError("原点扰动只支持带 TCP 本体状态的相对动作")
             self.train_mask = np.zeros(len(x), dtype=bool)
             self.train_mask[self.train] = True
-            self.state_scale = np.asarray(d.stats.state.std[9:12], dtype=np.float32)
+            self.state_scale = legacy.tcp_anchor(np.asarray(d.stats.state.std, dtype=np.float32))
             self.action_scale = np.asarray(action_stats["std"][:3], dtype=np.float32)
         self.action_stats = action_stats
         self.actions = a if self.anchors is not None else normalize(a, action_stats)
@@ -290,15 +249,41 @@ class Demonstrations:
             labels = self.codec.encode(chunk, self.anchors[i]).astype(np.float32)
             chunk = normalize(labels, self.action_stats)
         elif self.anchors is not None:
-            chunk = normalize(relative_tcp_chunk(chunk, self.anchors[i]), self.action_stats)
+            chunk = normalize(legacy.relative_tcp_chunk(chunk, self.anchors[i]), self.action_stats)
         state = self.states[i]
         if self.noise and self.train_mask[i]:
             offset = np.random.normal(0, self.noise, size=3).astype(np.float32)
-            state, chunk = perturb_anchor(state, chunk, offset, self.state_scale, self.action_scale)
+            state, chunk = legacy.perturb_anchor(state, chunk, offset, self.state_scale, self.action_scale)
         return dict(image=[cam[i] for cam in self.images], state=state, action=chunk)
 
     def __len__(self):
         return len(self.states)
+
+
+def select_actions(data, *, space=None, representation=None, legacy_tcp=None):
+    """将模型物理目标、原生控制器动作和历史 XYZ 标签分开选择。"""
+    if legacy_tcp:
+        if space or representation or "action" in data:
+            raise ValueError("--legacy-tcp 只适用于旧 Panda 平移实验，不能与物理动作配方同用")
+        data.pop("tcp_targets", None)
+        data.action_representation = legacy_tcp
+        return
+    if space or "action" in data:
+        if representation == "native":
+            raise ValueError("选择 --action-space 时只能使用 absolute 或 relative")
+        if space:
+            data.pop("action_representation", None)
+            data.pop("tcp_targets", None)
+            if "action" not in data:
+                data.action = {}
+            data.action.space = space
+        if representation:
+            data.action.representation = representation
+    elif representation in ("absolute", "relative"):
+        raise ValueError("请用 --action-space joint 或 eef 明确动作空间。旧 Panda 平移实验用 --legacy-tcp")
+    elif representation == "native":
+        data.pop("tcp_targets", None)
+        data.action_representation = "native"
 
 
 def main():
@@ -323,9 +308,8 @@ def main():
                         help="选择版本化物理动作，默认使用相对表示。省略时沿用配方。")
     rep = parser.add_mutually_exclusive_group()
     rep.add_argument("--action-representation", choices=["native", "absolute", "relative"],
-                     help="指定动作空间时为绝对或固定锚点相对目标。未指定时保留旧 TCP 配方。")
-    rep.add_argument("--tcp-targets", action="store_true", default=None,
-                     help="兼容旧命令，等价于 --action-representation absolute")
+                     help="absolute 和 relative 需提供 joint 或 eef 动作空间。native 直接学习控制器动作。")
+    rep.add_argument("--legacy-tcp", choices=["absolute", "relative"], help="仅复现实验用的 Panda XYZ 平移标签")
     parser.add_argument("--anchor-noise-mm", type=float, help="训练时 TCP 原点高斯扰动的单轴标准差，单位毫米")
     parser.add_argument("--initial-red-view", help="用指定视角的首帧红色重心代替网络的本体输入，仍使用实时图像")
     parser.add_argument("--resume", action="store_true")
@@ -335,22 +319,10 @@ def main():
     cfg.output_dir, cfg.run_id = str(args.output), args.output.name
     t, d = cfg.trainer, cfg.datasets.vla_data
     t.stop_after_steps, t.is_resume = args.stop_after, args.resume
-    # 旧命令保留旧字段，避免断点签名发生变化。命令行显式选择的表示优先于 YAML。
-    if args.action_space or "action" in d:
-        if args.tcp_targets or args.action_representation == "native":
-            parser.error("版本化动作空间不能与 --tcp-targets 或 native 同用")
-        if "action" not in d:
-            d.action = {}
-        if args.action_space:
-            d.action.space = args.action_space
-        if args.action_representation:
-            d.action.representation = args.action_representation
-            args.action_representation = None
-    if args.tcp_targets:
-        d.pop("action_representation", None)
-        d.tcp_targets = True
-    elif args.action_representation is not None:
-        d.pop("tcp_targets", None)
+    try:
+        select_actions(d, space=args.action_space, representation=args.action_representation, legacy_tcp=args.legacy_tcp)
+    except ValueError as exc:
+        parser.error(str(exc))
     for target, key, value in (
         (t, "max_train_steps", args.steps), (d, "per_device_batch_size", args.batch_size),
         (d, "workers", args.workers), (d, "alignment", args.alignment),
@@ -358,7 +330,7 @@ def main():
         (t, "eval_interval", args.eval_interval), (t, "save_interval", args.save_interval),
         (t.learning_rate, "base", args.lr),
         (d, "initial_red_view", args.initial_red_view), (d, "anchor_noise_mm", args.anchor_noise_mm),
-        (d, "time_periods", args.time_periods), (d, "action_representation", args.action_representation),
+        (d, "time_periods", args.time_periods),
     ):
         if value is not None:
             target[key] = value

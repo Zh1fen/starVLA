@@ -158,7 +158,8 @@ def test_relative_frames_and_delayed_replacement(uid):
 
     policy.codec = base
     cfg = dict(mode="realtime_async", control=s["controller"], delay_ms=0, horizon=6, refresh=6)
-    actions = Actions(policy, cfg)
+    layout = dict(neutral=[0.]*6 + [1.], keep=[False]*6 + [True], low=-1., high=1.)
+    actions = Actions(policy, cfg, layout)
     try:
         obs = dict(step=1, state_tick=5, state=x)
         result = actions.infer(obs)
@@ -347,7 +348,7 @@ def _run_targets(env, cfg, codec, targets, seed):
     assert env.evaluate()["success"].item()
     assert set(actions.guard.counts) <= {"velocity_limited"}
     if codec.fmt.space == "eef":
-        from starVLA.simulation.evaluator import verify
+        from starVLA.simulation.maniskill.trajectory import verify
         replay = verify(env, seed, initial, frames, dict(cfg, ik_guard_version=1))
         assert replay["replay_success"], replay
     return np.stack([o["state"] for o, _ in frames]), dict(actions.guard.counts)

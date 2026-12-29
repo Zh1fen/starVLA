@@ -1,8 +1,13 @@
 """验证仿真时序、数据划分与归一化，无需 GPU。"""
+from contextlib import closing, contextmanager
+import multiprocessing as mp
+
 import numpy as np
 import pytest
 
 from starVLA.simulation.runtime import Actions, Clock
+from starVLA.simulation.environment import StepResult
+from starVLA.simulation.renderer import Camera
 
 
 def config(mode="realtime_async"):
@@ -10,12 +15,16 @@ def config(mode="realtime_async"):
                 control_hz=50, camera_hz=20, control="pd_ee_delta_pose")
 
 
+def delta_layout():
+    return dict(neutral=[0.]*6+[1.], keep=[False]*6+[True], low=-1., high=1.)
+
+
 def chunk():
     return np.repeat(np.arange(4, dtype=np.float32)[:, None] / 4, 7, axis=1)
 
 
 def test_stale_prefix_is_skipped_and_future_replaced():
-    policy = Actions(None, config())
+    policy = Actions(None, config(), delta_layout())
     policy.accept((10, chunk(), 0., .04), 12)
     assert set(policy.queue) == {12, 13}
     np.testing.assert_equal(policy.queue[12][0], chunk()[2])
@@ -26,7 +35,7 @@ def test_stale_prefix_is_skipped_and_future_replaced():
 
 
 def test_sync_keeps_first_action_and_holds_gripper():
-    policy = Actions(None, config("realtime_sync"))
+    policy = Actions(None, config("realtime_sync"), delta_layout())
     policy.accept((0, chunk(), 0., .06), 3)
     a, source = policy.get({"step": 3})
     assert source == 0
@@ -40,9 +49,10 @@ def test_sync_keeps_first_action_and_holds_gripper():
 
 def test_joint_fallback_retains_absolute_position():
     cfg = dict(config(), control="pd_joint_pos")
-    policy = Actions(None, cfg)
-    policy.next_request = 4
     q = np.arange(7, dtype=np.float32) * .4
+    layout = dict(neutral=[*q, 1.], keep=[True]*8, low=-np.inf, high=np.inf)
+    policy = Actions(None, cfg, layout)
+    policy.next_request = 4
     a, source = policy.get(dict(step=0, state=q))
     np.testing.assert_array_equal(a[:7], q)
     assert source == -1 and a[-1] == 1
@@ -54,7 +64,7 @@ def test_blocking_replans_and_rejects_invalid_outputs():
     def predict(obs):
         calls.append(obs["step"])
         return chunk()
-    policy = Actions(predict, config("step"))
+    policy = Actions(predict, config("step"), delta_layout())
     for k in range(5):
         a, source = policy.get({"step": k})
         np.testing.assert_equal(a, chunk()[k % 2])
@@ -120,49 +130,83 @@ def test_step_mode_has_no_poll_or_wall_clock_wait(monkeypatch):
     assert clock.applied is not None and clock.lateness_ms == []
 
 
-class _FakeScene:
-    def __init__(self, cfg, camera=False):
-        self.gate = cfg["gate"]
-        self.value = 0
+class _Scene:
+    def __init__(self, result=StepResult()):
+        self.result = result
+        self.bound = self.closed = False
+        self.samples = []
+        self.steps = self.value = 0
 
-    def reset(self, seed):
-        self.value = 0
+    def reset(self, seed, options=None):
+        self.value = self.steps = 0
 
-    def get_state(self):
-        import torch
-        return torch.tensor([self.value])
+    def observe(self):
+        return np.array([self.value, self.steps], dtype=np.float32)
 
-    def set_state(self, state):
-        self.value = int(state.item())
+    def action_layout(self):
+        return dict(neutral=np.zeros(2), keep=[False, True], low=-1., high=1.)
 
-    def _get_obs_sensor_data(self):
-        import torch
-        if self.value == 1:
+    @contextmanager
+    def bind(self, clock, guard):
+        self.bound = True
+        self.clock = clock
+        try:
+            yield guard
+        finally:
+            self.bound = False
+
+    def step(self, action):
+        assert action.shape == (2,)
+        self.clock.wait()
+        self.steps += 1
+        self.value = int(action[0])
+        self.clock.finish()
+        return self.result
+
+    def success(self):
+        return True
+
+    def capture_render_state(self, tick):
+        self.samples.append(tick)
+        return self.value
+
+    def close(self):
+        self.closed = True
+
+
+class _Replica:
+    def __init__(self, cfg):
+        self.gate = cfg.get("gate")
+
+    def render(self, value, reset, views):
+        if value == 1 and self.gate is not None:
             assert self.gate.wait(timeout=15)
-        if self.value < 0:
+        if value < 0:
             raise ValueError("bad snapshot")
-        return {key: {"rgb": torch.full((1, 4, 4, 3), self.value+i, dtype=torch.uint8)}
-                for i, key in enumerate(["base_camera", "hand_camera"])}
+        for i, view in enumerate(views):
+            view[:] = value+i
+        return "native"
 
     def close(self):
         pass
 
 
-def test_shared_camera_backpressure_history_and_worker_failure():
-    import multiprocessing as mp
-    from starVLA.simulation.renderer import Camera
+def _camera_config(mode="realtime_async", **kw):
+    return dict(config(mode), size=4, seed=1, cameras={"left": "one", "right": "two"}, **kw)
 
-    cfg = dict(config(), size=4, seed=1, gate=mp.get_context("spawn").Event())
-    env = _FakeScene(cfg)
-    camera = Camera(_FakeScene, cfg)
-    try:
-        first = camera.reset(env)
+
+def test_shared_camera_backpressure_history_and_worker_failure():
+    gate = mp.get_context("spawn").Event()
+    env = _Scene()
+    with closing(Camera(_Replica, _camera_config(gate=gate))) as camera:
+        first = camera.reset(env, dict(seed=1))
         assert first["readback"] == "native"
         env.value = 1
         camera.capture(25)
         camera.capture(50)
         assert camera.dropped == 1 and camera.receive() is first
-        cfg["gate"].set()
+        assert 50 not in env.samples and camera.skipped[0]["tick"] == 50
+        gate.set()
         second = camera.receive(True)
         assert second["tick"] == 25
         assert second["captured"] <= second["rendered"] <= second["available"]
@@ -170,48 +214,39 @@ def test_shared_camera_backpressure_history_and_worker_failure():
             np.testing.assert_array_equal(first["image"][i], i)
             np.testing.assert_array_equal(second["image"][i], i+1)
         camera.blocking = True
-        camera.reset(env)
+        third = camera.reset(env, dict(seed=2))
+        assert third["episode_id"] != second["episode_id"]
         assert not camera.pending and len(camera.events) == 1 and camera.dropped == 0
         env.value = -1
         with pytest.raises(RuntimeError, match="bad snapshot"):
             camera.capture(25)
-    finally:
-        cfg["gate"].set()
-        camera.close()
     assert not camera.worker.is_alive()
 
 
 def test_camera_state_stays_aligned_during_delayed_delivery_and_drops():
-    from starVLA.simulation.runtime import ObservationHistory
-
-    class Camera:
-        dropped = 0
-        ready = 0
-        pending = False
-
-        def capture(self, tick):
-            if self.pending:
-                self.dropped += 1
-            self.pending = True
-
-        def receive(self):
-            return dict(tick=self.ready)
-
-    camera = Camera()
-    now = [0]
-    history = ObservationHistory(camera, lambda: now[0], 0, "aligned")
-    now[0] = 25
-    history.capture(25)
-    now[0] = 50
-    history.capture(50)
-    assert history.observe(5, 50)["state"] == 0
-    camera.ready = 25
-    now[0] = 60
-    obs = history.observe(6, 60)
-    assert (obs["state_tick"], obs["state"], obs["current_state"]) == (25, 25, 60)
-    history.alignment = "latest"
-    obs = history.observe(6, 60)
-    assert (obs["state_tick"], obs["state"], obs["camera_state"]) == (60, 60, 25)
+    gate = mp.get_context("spawn").Event()
+    env = _Scene()
+    with closing(Camera(_Replica, _camera_config(gate=gate))) as camera:
+        camera.reset(env, dict(seed=1))
+        env.value, env.steps = 1, 25
+        camera.capture(25)
+        env.steps = 50
+        camera.capture(50)
+        obs = camera.observe(5, 50, "aligned")
+        assert obs["state"][1] == 0 and obs["image"][0].max() == 0
+        gate.set()
+        camera.receive(True)
+        env.steps = 60
+        obs = camera.observe(6, 60, "aligned")
+        assert (obs["state_tick"], obs["state"][1], obs["current_state"][1]) == (25, 25, 60)
+        obs = camera.observe(6, 60, "latest")
+        assert (obs["state_tick"], obs["state"][1], obs["camera_state"][1]) == (60, 60, 25)
+        assert obs["image"][0].min() == 1
+        with pytest.raises(RuntimeError, match="未来"):
+            camera.observe(1, 10, "latest")
+        camera.latest["episode_id"] -= 1
+        with pytest.raises(RuntimeError, match="当前回合"):
+            camera.observe(7, 70, "aligned")
 
 
 def test_split_and_normalization_only_use_training_episodes():
@@ -234,7 +269,7 @@ def test_split_and_normalization_only_use_training_episodes():
 
 
 def test_async_requests_expiry_and_overlapping_chunks():
-    policy = Actions(lambda obs: chunk(), config())
+    policy = Actions(lambda obs: chunk(), config(), delta_layout())
     try:
         _, source = policy.get({"step": 0})
         assert source == -1 and policy.requests == 1
@@ -251,7 +286,7 @@ def test_async_requests_expiry_and_overlapping_chunks():
 
 
 def test_replay_rejects_drift_even_if_task_successful(monkeypatch):
-    from starVLA.simulation import evaluator
+    from starVLA.simulation.maniskill import trajectory
 
     class Env:
         starvla_fixed_horizon = True
@@ -265,10 +300,10 @@ def test_replay_rejects_drift_even_if_task_successful(monkeypatch):
 
     env = Env()
     env.position = 0.  # 原场景在最后一次控制后的关节参考
-    monkeypatch.setattr(evaluator, "restore", lambda env, *_: setattr(env, "position", 0.))
-    monkeypatch.setattr(evaluator.ms, "state", lambda env: np.full(16, env.position))
+    monkeypatch.setattr(trajectory, "restore", lambda env, *_: setattr(env, "position", 0.))
+    monkeypatch.setattr(trajectory.ms, "state", lambda env: np.full(16, env.position))
     frames = [(dict(current_state=np.zeros(16)), np.zeros(7)) for _ in range(3)]
-    result = evaluator.verify(env, 0, None, frames, dict(config(), stop_on_done=False))
+    result = trajectory.verify(env, 0, None, frames, dict(config(), stop_on_done=False, qdim=9))
     assert not result["replay_success"]
     assert result["replay_joint_max_error"] == pytest.approx(.03)
 
@@ -302,7 +337,7 @@ def test_injected_delay_is_not_policy_time(monkeypatch):
         now[0] += .003
         return chunk()
 
-    actions = Actions(predict, dict(config("step"), delay_ms=40))
+    actions = Actions(predict, dict(config("step"), delay_ms=40), delta_layout())
     try:
         _, source = actions.get(dict(step=0))
         stats = runtime.inference_stats(actions.events, [dict(source=source, applied=.045)])
@@ -314,61 +349,77 @@ def test_injected_delay_is_not_policy_time(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["step", "realtime_sync", "realtime_async"])
-def test_generic_episode_uses_robot_layout_and_accounts_for_every_request(monkeypatch, mode):
-    from time import perf_counter
-    from starVLA.simulation import evaluator
+def test_generic_episode_uses_robot_layout_and_accounts_for_every_request(mode):
+    from starVLA.simulation.evaluator import run_episode
 
-    class Env:
-        starvla_fixed_horizon = True
-        _elapsed_steps = 0
-        position = np.zeros(2, dtype=np.float32)
-
-        def _before_simulation_step(self):
-            pass
-
-        def _after_simulation_step(self):
-            pass
-
-        def _step_action(self, action):
-            assert action.shape == (2,)
-            self._before_simulation_step()
-            self.position = action.copy()
-            self._after_simulation_step()
-
-        def evaluate(self):
-            return {"success": np.array(True)}
-
-    class Camera:
-        dropped = 0
-
-        def reset(self, env, seed):
-            self.events = []
-            self.capture(0)
-            return self.receive()
-
-        def capture(self, tick):
-            t = perf_counter()
-            self.events.append(dict(tick=tick, captured=t, rendered=t, available=t))
-
-        def receive(self, wait=False):
-            return self.events[-1]
-
-    monkeypatch.setattr(evaluator.ms, "state", lambda env: env.position.copy())
-    monkeypatch.setattr(evaluator.ms, "action_layout", lambda env, cfg: {
-        "neutral": np.zeros(2), "keep": [False, True], "low": -1., "high": 1.})
-    cfg = dict(config(mode), steps=10, physics_hz=100, control_hz=100, camera_hz=50, stop_on_done=False)
-    env = Env()
-    stats, trace, frames = evaluator.run_episode(
-        env, Camera(), cfg, lambda obs: np.ones((4, 2), dtype=np.float32), 42)
-    assert len(frames) == env._elapsed_steps == stats["step_budget"] == 10
+    cfg = _camera_config(mode, steps=10, stop_on_done=False)
+    cfg.update(physics_hz=50, control_hz=50, camera_hz=25)
+    env = _Scene()
+    with closing(env), closing(Camera(_Replica, cfg)) as camera:
+        env.reset(42)
+        stats, trace, frames = run_episode(env, camera, cfg, lambda obs: np.ones((4, 2), np.float32), 42)
+    assert len(frames) == env.steps == stats["step_budget"] == 10
+    assert env.closed and not env.bound and not camera.worker.is_alive()
     assert stats["requests"] == stats["accepted"]+stats["unaccepted"]
     assert stats["applied_chunks"] == len({r["source"] for r in trace["control"] if r["source"] >= 0})
     assert stats["accepted"] == stats["applied_chunks"]+stats["unused_chunks"]
-    assert stats["frames"] == 6 and stats["success"]
+    assert stats["frames"] + stats["dropped"] == 6 and stats["success"]
+    timing = {(r["episode_id"], r["frame_id"]): r for r in trace["camera"]}
+    for row in trace["control"]:
+        image = timing[row["episode_id"], row["frame_id"]]
+        assert image["captured"] <= image["rendered"] <= image["available"] <= row["observed"]
+        assert image["tick"] == row["frame_tick"] <= row["state_tick"] == row["step"]
     if mode == "step":
-        assert stats["accepted"] == 5 and stats["holds"] == 0
+        assert stats["accepted"] == 5 and stats["holds"] == 0 and not stats["dropped"]
     else:
         assert stats["holds"] >= 1
+
+
+@pytest.mark.parametrize("result", [StepResult(False, True), StepResult(True, False, True)])
+def test_success_termination_and_truncation_are_independent(result):
+    from starVLA.simulation.evaluator import run_episode
+
+    cfg = _camera_config("step", steps=10)
+    env = _Scene(result)
+    with closing(env), closing(Camera(_Replica, cfg)) as camera:
+        stats, _, _ = run_episode(env, camera, cfg, lambda obs: np.ones((4, 2)), 42)
+    assert stats["steps"] == 1
+    assert (stats["success"], stats["terminated"], stats["truncated"]) == (
+        result.success, result.terminated, result.truncated)
+
+
+def test_async_failure_releases_callback_worker_and_thread():
+    from threading import current_thread
+    from starVLA.simulation.evaluator import run_episode
+
+    workers = []
+
+    def bad_policy(obs):
+        workers.append(current_thread())
+        raise ValueError("policy failed")
+
+    cfg = _camera_config("realtime_async", steps=10)
+    env = _Scene()
+    with pytest.raises(ValueError, match="policy failed"):
+        with closing(env), closing(Camera(_Replica, cfg)) as camera:
+            run_episode(env, camera, cfg, bad_policy, 42)
+    assert env.closed and not env.bound and not camera.worker.is_alive()
+    assert workers and not any(thread.is_alive() for thread in workers)
+
+
+def test_dead_renderer_and_stale_delivery_are_errors():
+    env = _Scene()
+    with closing(Camera(_Replica, _camera_config())) as camera:
+        camera.reset(env, dict(seed=1))
+        camera.capture(1)
+        key, captured, state = camera.pending
+        camera.pending = ((key[0]-1, *key[1:]), captured, state)
+        with pytest.raises(RuntimeError, match="错序"):
+            camera.receive(True)
+        camera.worker.terminate()
+        camera.worker.join(timeout=3)
+        with pytest.raises(RuntimeError, match="意外退出"):
+            camera.receive(True)
 
 
 def test_yield_clock_uses_same_deadlines_and_bounds_poll_window(monkeypatch):
@@ -408,11 +459,12 @@ def test_yield_clock_uses_same_deadlines_and_bounds_poll_window(monkeypatch):
 
 def test_renderer_options_and_unsupported_readback(monkeypatch):
     from starVLA.simulation import renderer, runtime
+    from starVLA.simulation.maniskill import rendering
     from types import SimpleNamespace
     with pytest.raises(ValueError, match="rgb_readback"):
         renderer.Camera(None, dict(config(), rgb_readback="invalid"))
-    assert renderer._host_cameras(SimpleNamespace(obs_mode="depth"), ["depth"]) is None
-    assert renderer._host_cameras(SimpleNamespace(obs_mode="rgb", num_envs=8), ["front"]) is None
+    assert rendering._host_cameras(SimpleNamespace(obs_mode="depth"), ["depth"]) is None
+    assert rendering._host_cameras(SimpleNamespace(obs_mode="rgb", num_envs=8), ["front"]) is None
     monkeypatch.delattr(runtime.os, "sched_yield", raising=False)
     with pytest.raises(ValueError, match="sched_yield"):
         Clock(dict(config(), clock_wait="yield"), None)
@@ -435,3 +487,58 @@ def test_rejected_arm_is_not_a_first_application():
     rejected = inference_stats(events, controls[::2])
     assert rejected["applied_chunks"] == 0 and "infer_to_apply_ms" not in rejected
     assert "ready_to_apply_ms" not in rejected
+
+
+def test_timeout_reset_and_episode_cache():
+    gate = mp.get_context("spawn").Event()
+    env = _Scene()
+    with closing(Camera(_Replica, _camera_config(gate=gate))) as camera:
+        camera.reset(env, dict(seed=1))
+        env.value = 1
+        camera.capture(25)
+        camera.timeout = .02
+        try:
+            with pytest.raises(TimeoutError, match="超时"):
+                camera.receive(True)
+        finally:
+            gate.set()
+            camera.timeout = 10.
+        env.value = 5
+        frame = camera.reset(env, dict(seed=2))
+        assert camera.episode == frame["episode_id"] == 1 and frame["tick"] == 0
+        assert np.all(frame["image"][0] == 5) and frame["camera_state"][0] == 5
+        assert len(camera.events) == 1 and camera.events[0]["episode_id"] == 1
+
+
+def test_warmup_never_advances_a_script_and_does_not_reset_physics():
+    from starVLA.simulation.evaluator import run_episode
+
+    cfg = _camera_config("step", steps=3)
+    ctrl = []
+
+    def policy(obs):
+        ctrl.append(obs["step"])
+        return np.ones((4, 2))
+
+    with closing(_Scene()) as env, closing(Camera(_Replica, cfg)) as camera:
+        env.reset(42)
+        env.steps = 5
+        run_episode(env, camera, cfg, policy, 42, warmup=True)
+        assert ctrl == [0, 2] and env.steps == 8
+
+
+def test_physics_hook_restores_class_methods_after_failure():
+    from starVLA.simulation.maniskill import clock_hooks
+
+    class Env:
+        def _before_simulation_step(self):
+            raise RuntimeError("callback failed")
+
+        def _after_simulation_step(self):
+            pass
+
+    env = Env()
+    with pytest.raises(RuntimeError, match="callback failed"):
+        with clock_hooks(env, Clock(config("step"), None)):
+            env._before_simulation_step()
+    assert not vars(env)
