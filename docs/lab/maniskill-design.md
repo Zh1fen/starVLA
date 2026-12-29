@@ -1,20 +1,20 @@
 # ManiSkill 技术债与验收清单
 
-**共 9 项技术债，分为 42 个验收子项。截至 Phase 2.1 已通过 17 个子项，24 个待验收，另有 1 个持续执行。** 这里记录后续要做的工作。已有成果和实验指标见[仿真回归](experiments/maniskill-simulation.md)和[Panda ACT](experiments/maniskill-panda-act.md)。具体命令见[操作手册](../../examples/simBenchmarks/ManiSkill/README.md)。
+**共 9 项技术债，分为 42 个验收子项。截至 Phase 3 已通过 22 个子项，19 个待验收，另有 1 个持续执行。** 这里记录后续要做的工作。已有成果和实验指标见[仿真回归](experiments/maniskill-simulation.md)和[Panda ACT](experiments/maniskill-panda-act.md)。具体命令见[操作手册](../../examples/simBenchmarks/ManiSkill/README.md)。
 
-已保存基线，验证 Franka Panda 和 PiPER X 的动作与运动学，完成仿真接口、独立渲染和 ACT 专项逻辑的整改。P0 先固定基线和接口，P1 再验证扩展与可比性，P2 开展新算法和规模化实验。这是工作顺序建议，编号沿用最初审查顺序。每条只在一处勾选，跨项依赖按编号引用。
+已保存基线，验证 Franka Panda 和 PiPER X 的动作与运动学，完成仿真接口、独立渲染、ACT 专项逻辑和基础异步调度的整改。P0 先固定基线和接口，P1 再验证扩展与可比性，P2 开展新算法和规模化实验。这是工作顺序建议，编号沿用最初审查顺序。每条只在一处勾选，跨项依赖按编号引用。
 
 | 编号 | 原始问题 | 先查哪里 | 整项状态 |
 | --- | --- | --- | --- |
 | [D01](#d01) | 仿真公共层与 ManiSkill 耦合 | 环境接口、快照和插件 | [四项已复核](experiments/maniskill-simulation.md#phase-21-复核) |
 | [D02](#d02) | 动作语义和运动学依赖 Panda | 两本体、四种表示和原生增量 | [八项已复核](experiments/maniskill-simulation.md#phase-11-复核) |
-| [D03](#d03) | 实时调度算法与运行器耦合 | 时钟、动作队列和推理线程 | 有基线，待拆分 |
+| [D03](#d03) | 实时调度算法与运行器耦合 | 时钟、动作队列和推理线程 | [五项通过](experiments/maniskill-simulation.md#phase-3-实时时钟与异步执行)，D03.6 待 Phase 5 |
 | [D04](#d04) | 训练入口依赖 ACT 和小数据集 | 数据、模型、训练接口 | 有基线，待通用化 |
 | [D05](#d05) | 历史实验逻辑进入公共策略 | 首帧红色参照、时间编码 | [三项通过，补查 D05.3](experiments/maniskill-simulation.md#phase-21-复核) |
 | [D06](#d06) | 配置与运行参数复杂 | 命令、配置覆盖和依赖 | 待整理 |
 | [D07](#d07) | 评测协议不统一 | 实验条件、指标、失败统计 | 有记录，待定协议 |
 | [D08](#d08) | 缺少能区分异步算法的任务 | 专家技能、动态目标、对照实验 | 静态已验证，动态待做 |
-| [D09](#d09) | 工作树与可复现版本未对齐 | Git 标签、旧权重、测试证据 | 已到 `maniskill-phase2.1`，持续回归 |
+| [D09](#d09) | 工作树与可复现版本未对齐 | Git 标签、旧权重、测试证据 | 已到 `maniskill-phase3`，持续回归 |
 
 ## 六阶段整改路线
 
@@ -42,9 +42,11 @@ Phase 表示依赖顺序，P0、P1、P2 表示优先级。表中每个子项只�
 3. 当主项所列工作及依赖都有证据，再更新表中状态。若范围变化，保留原编号、调整原因与替代项。拆分和合并不应让剩余工作消失。后续回归失败时重新打开对应子项。
 4. 交接时列出这次通过了什么、仍缺什么、下一项从哪里开始。旧测试通过只说明已覆盖的行为仍成立。新功能还需要能暴露原问题的用例。
 
-**下一步是 Phase 3。** 先把 D03.1–D03.5 的时间尺度、调度规则和旧行为写成可重放的用例。分开动作采样、控制、推理和相机频率，验证不同频率下动作块的物理时长，再拆分请求调度、推理与动作缓冲。物理和控制超时单独量化。RTC 与动态任务对照仍在 Phase 5。
+**下一步是 Phase 4。** 先核对配置来源、原生轨迹与 LeRobot 行的对应关系、训练和验证的同源隔离，再拆分样本读取和训练入口。沿用固定实验对照，训练恢复、PiPER X 学习策略和第二个真实模型各自验收。RTC 与动态任务仍在 Phase 5。
 
 Phase 1 在 [robot](../../starVLA/simulation/robot/) 中分开本体、离线运动学和动作表示，见[动作实验](experiments/maniskill-simulation.md#phase-1-动作与运动学)。Phase 2 将仿真器专有实现和策略适配分别整理到 [maniskill](../../starVLA/simulation/maniskill/) 和 [policy](../../starVLA/simulation/policy/)，见[回归与限定范围](experiments/maniskill-simulation.md#phase-2-仿真接口与独立渲染)。
+
+[Phase 3](experiments/maniskill-simulation.md#phase-3-实时时钟与异步执行)增加独立的模型时间尺度、请求计划、推理工作线程和动作缓冲。先看[频率与配置](../../examples/simBenchmarks/ManiSkill/README.md#分开设置动作采样和推理频率)，需要复核执行过程时查看[时序字段](../../examples/simBenchmarks/ManiSkill/README.md#如何看时序)。
 
 ## 已验证基线与边界
 
@@ -99,22 +101,22 @@ Phase 1 在 [robot](../../starVLA/simulation/robot/) 中分开本体、离线运
 
 ### 模型时间尺度与实时执行
 
-[运行器](../../starVLA/simulation/runtime.py)的 `Actions` 目前同时管理单个在途请求、延迟注入、队列、动作转换、保持与统计。先把旧行为写成可重放的时序用例，再替换算法。下表的新字段是建议，现有命令以[运行入口](../../examples/simBenchmarks/ManiSkill/run.py)为准。
+[运行器](../../starVLA/simulation/runtime.py)负责物理时钟、推理线程与动作下发。[调度层](../../starVLA/simulation/scheduling.py)定义策略时间尺度、请求调度、目标缓冲和保持规则。[评测器](../../starVLA/simulation/evaluator.py)记录原始事件，[统计模块](../../starVLA/simulation/timing.py)计算延迟和吞吐。可独立替换 `Scheduler`。
 
-| 量 | 当前行为 | 目标与边界 |
+| 量 | 取值来源 | 已验证边界 |
 | --- | --- | --- |
-| H | ACT 当前为 24，加载时校验块长 | 从模型和权重读取，校验输出。[π₀.₅ 类](../../starVLA/model/framework/VLM4A/PI05.py)默认 50，[LIBERO 示例](../../examples/simBenchmarks/LIBERO/train_files/openpi/pi05_libero_8gpu.yaml)为 10。不能按模型名写死 |
-| action_hz | ACT 要求训练数据 fps 等于控制频率 | 标明预测动作的采样间隔。首末采样点相隔 (H−1)/action_hz，按每步保持一周期可覆盖 H/action_hz |
-| control_hz | Panda 50 Hz，每 20 ms 下发 | 改频时保持可比的任务秒数，检查控制器和增量尺度 |
-| inference_hz | 现用 refresh=6 控制步，50 Hz 时名义约 8.33 Hz | 目标请求率可配。5 Hz 对应 200 ms，在 50 Hz 控制下为 10 步。模型完成率和有效采用率单列 |
-| camera_hz | Panda 20 Hz | 单独配置。保留当前不高于控制频率的检查，放开前验证多次拍摄在同一周期内的选择规则 |
-| physics_hz | Panda 500 Hz，原生任务可能不同 | 固定到任务协议，保留后端配置和原始回放值。当前要求整除控制频率。500/30 无效，不能静默调整 |
+| H | 策略声明或 ACT 的 `framework.chunk_size` | 旧 ACT 实测 24，合成策略与接口覆盖 10、24、50。按权重读取，禁止按模型名称猜测 |
+| action_hz | 策略声明或训练数据 fps | 低频绝对目标保持到下一采样点，每次控制按实测状态执行。覆盖 H / action_hz 秒。拒绝重复增量和高于控制频率的动作 |
+| control_hz | Panda 默认 50 Hz | 单独改频时保持原时长并向上取整，显式步数优先。原生时限与执行预算分别记录 |
+| inference_hz | 显式 Hz，或沿用默认 refresh=6 | 按绝对控制步排期，繁忙跳过，最多一个在途请求。与显式 refresh 互斥。发起、完成、被接收与实际采用分开统计 |
+| camera_hz | Panda 默认 20 Hz | 不超过控制频率。繁忙跳帧与过期动作分别统计 |
+| physics_hz | 任务或轨迹，Panda 默认 500 Hz | 必须是控制频率的整数倍，500/30 无效。墙钟晚到时补齐物理步 |
 
-- [ ] **D03.1 · P0** 让执行器从策略取得 H、动作间隔及输出布局，覆盖 H=10、24、50 和错误形状。频率不同须明确插值、保持或拒绝。测试 10 Hz 的 50 个动作在 50 Hz 控制下仍覆盖原来的 5 秒，禁止把 Delta 重复五次。先用已知轨迹测位移、旋转、夹爪事件和时长，单独报告真实模型覆盖范围。
-- [ ] **D03.2 · P0** 将请求周期与块长解耦。测试 50/5 和不能整除的 50/7，按绝对期限验证长时间无累积漂移。对 5 Hz 请求加 300 ms 推理耗时，记录错过的请求、跳过或合并策略和队列上界。单请求在途时完成率不可能维持 5 Hz。
-- [ ] **D03.3 · P0** 分离推理工作线程、请求调度、带时戳的动作缓冲、保持策略和计时统计。相同输入下逐步比对旧行为。步进等待推理且不推进物理，实时同步清空旧队列并从新块首步执行，实时异步保留旧动作并跳过过期前缀。固定第 0 步发起、第 3 步接收且两种动作频率相同时，同步取 A0，异步取 A3。
-- [ ] **D03.4 · P0** 验证首次无动作、部分过期、整块过期、跨块替换、推理异常、停止和重置。逐步增量归零、绝对目标与夹爪按布局保持。检查实际执行的动作来源、首个生效步、保持步数、队列清空和迟到结果不会污染下一回合。
-- [ ] **D03.5 · P0** 按 D07 核对物理、控制、相机和推理的实测分布。分别跑空策略、确定性动作和真实 ACT，区分机器负载、相机读回、模型计算与人为延迟。对比睡眠和让出时间片的等待方式，记录 CPU 成本。RTF 接近 1 时仍要报告局部超时。
+- [x] **D03.1 · P0** 让执行器从策略取得 H、动作间隔及输出布局，覆盖 H=10、24、50 和错误形状。频率不同须明确插值、保持或拒绝。测试 10 Hz 的 50 个动作在 50 Hz 控制下仍覆盖原来的 5 秒，禁止把 Delta 重复五次。先用已知轨迹测位移、旋转、夹爪事件和时长，单独报告真实模型覆盖范围。
+- [x] **D03.2 · P0** 将请求周期与块长解耦。测试 50/5 和不能整除的 50/7，按绝对期限验证长时间无累积漂移。对 5 Hz 请求加 300 ms 推理耗时，记录错过的请求、跳过或合并策略和队列上界。单请求在途时完成率不可能维持 5 Hz。
+- [x] **D03.3 · P0** 分离推理工作线程、请求调度、带时戳的动作缓冲、保持策略和计时统计。相同输入下逐步比对旧行为。步进等待推理且不推进物理，实时同步清空旧队列并从新块首步执行，实时异步保留旧动作并跳过过期前缀。固定第 0 步发起、第 3 步接收且两种动作频率相同时，同步取 A0，异步取 A3。
+- [x] **D03.4 · P0** 验证首次无动作、部分过期、整块过期、跨块替换、推理异常、停止和重置。逐步增量归零、绝对目标与夹爪按布局保持。检查实际执行的动作来源、首个生效步、保持步数、队列清空和迟到结果不会污染下一回合。
+- [x] **D03.5 · P0** 按 D07 核对物理、控制、相机和推理的实测分布。分别跑空策略、确定性动作和真实 ACT，区分机器负载、相机读回、模型计算与人为延迟。对比睡眠和让出时间片的等待方式，记录 CPU 成本。RTF 接近 1 时仍要报告局部超时。
 - [ ] **D03.6 · P2** 用同一调度接口比较基础异步与 RTC 等新方法。保留对已承诺动作的约束、重叠区融合、延迟补偿、自适应预测与执行长度等候选方向。逐项说明实际实现、适用模型和未实现范围。仅跳过过期动作不能标作 RTC。按 D07 和 D08 报告成功率以及切换处位置、速度和加速度变化。
 
 ## D04
@@ -226,13 +228,14 @@ STARVLA_TEST_PHYSICS=1 STARVLA_TEST_PLANNER=1 python -m pytest -q tests/test_man
 
 - [后端与插件](../../tests/test_maniskill_backend.py)覆盖外部插件、跨进程回放和主场景与副本的双视角对照。见 [Phase 2 记录](experiments/maniskill-simulation.md#phase-2-仿真接口与独立渲染)，下表 D01、D05 的证据以该节的归档目录为根。
 - [动作与运动学](../../tests/test_maniskill_robot.py)包含 `test_control_matrix`、`test_native_controller_target`、`test_fk_ik_offline_guards`、`test_relative_frames_and_delayed_replacement` 和 `test_lerobot_target_columns_and_anchor`。日志根目录与复查步骤见 [Phase 1 记录](experiments/maniskill-simulation.md#phase-1-动作与运动学)。
+- [调度与动作采样](../../tests/test_maniskill_scheduling.py)覆盖旧刷新行为、请求期限、跳步、等待、繁忙、过期与重置。物理跟踪见 `test_physics_tracking_matches_expanded_targets`。下表 D03 的归档目录见 [Phase 3 记录](experiments/maniskill-simulation.md#phase-3-实时时钟与异步执行)。
 - [时钟与队列](../../tests/test_maniskill_runtime.py)可从 `test_stale_prefix_is_skipped_and_future_replaced`、`test_camera_state_stays_aligned_during_delayed_delivery_and_drops` 和 `test_timing_uses_first_application_and_excludes_unused_chunks` 开始。
 - [本体与集成](../../tests/test_maniskill_integration.py)可从 `test_piper_x_vertical_ik_against_urdf`、`test_relative_tcp_chunk_anchor_and_legacy_modes` 和 `test_mode_identical_physics_for_same_actions` 开始。
 - [录制与重放](../../tests/test_maniskill_trajectories.py)可从 `test_official_motionplan_replay_and_dataset`、`test_dual_arm_actions_roundtrip` 和 `test_merge_rejects_duplicates_and_conflicting_configuration` 开始。
 
 [Phase 2.1 的复验表](experiments/maniskill-simulation.md#九个问题与复验依据)记录改动位置、测试入口和证据。D01.1 的时限与快速路径、D01.3 的阻塞与状态复用、D01.4 的控制步末采样和 D05.3 的无本体描述路径以复验为准。原表中的 7 组图像对照没有覆盖控制步末的调度顺序，早期测试也没有覆盖全部外接本体的训练入口。
 
-[Phase 1.1 复核](experiments/maniskill-simulation.md#phase-11-复核)补充了误放行、错列、保护版本与数值边界证据。D02.1、D02.4–D02.8 按修复版复验。D03.4 的手臂接受统计已有回归用例，调度器异常和重置仍归 Phase 3。下表保留原始验收记录。
+[Phase 1.1 复核](experiments/maniskill-simulation.md#phase-11-复核)补充了误放行、错列、保护版本与数值边界证据。D02.1、D02.4–D02.8 按修复版复验。D03.4 沿用手臂接受统计的用例，Phase 3 补测调度器异常和重置。
 
 | 子项 | 范围和版本 | 实际检查和结果 | 证据 | 状态与剩余工作 |
 | --- | --- | --- | --- | --- |
@@ -240,14 +243,19 @@ STARVLA_TEST_PHYSICS=1 STARVLA_TEST_PLANNER=1 python -m pytest -q tests/test_man
 | D01.2 | 外部插件、两种本体原生回放 | 独立模块注册任务、本体、逐步与整回合策略，跨进程重放导出 3 帧。省略模块时拒绝。Panda 和 PiPER X 共 4/4，1,023 条动作一致 | `accept01/native_*`、`verification.json`、后端测试 | 通过，插件本体继承 Panda |
 | D01.3 | 同一初态下延迟 0、125 ms | 静止与运动各 300 步。600/600 交付顺序与状态配对正确，含丢帧、跨回合复用。另测超时、进程故障和错序 | `delay01/`、`moving01/`、时钟测试 | 通过，实时性能另见 D03 |
 | D01.4 | 224 × 224 两路 RGB | 7 组同刻对照。移动、变色、遮挡、改变外参、重建和跨回合重置均通过。可见目标最小 IoU 为 1，投影偏差最大 0.649 px | `accept01/sync/` | 通过，动态任务另见 D08 |
-| D02.1 | 两本体的版本 1 描述 | 关节错序、同维异义、控制频率不符均拒绝。核对 9 种原生控制模式 | `inputs.json`、`logs/gpu02.log` | 通过，仅固定基座单臂 |
+| D02.1 | 两本体的版本 1 描述 | 关节错序、同维异义、控制频率不符均拒绝。核对 9 种原生控制模式 | `inputs.json`、`logs/gpu03.log` | 通过，仅固定基座单臂 |
 | D02.2 | 原始指令、目标与实测状态 | 4 条新导出共 1,023 步与原始 HDF5 指令逐项相等。实测增量与目标增量分别对照 | `lerobot/`、`inputs.json` | 通过，保留原始指令 |
 | D02.3 | 固定锚点与过期动作 | 10、24、50 步窗口，延迟、重叠、替换、曝光与控制错位。64 条旧示范两种空间各 6,825 个训练窗口 | `logs/cpu04.log`、`logs/legacy03.log` | 通过，调度器整改在 D03 |
-| D02.4 | 旋转与坐标 | 4 种旋转表示、两种相对坐标约定、非零基座和 TCP 偏移。逐步比对原生末端目标 | `logs/gpu02.log` | 通过，XYZ 旧版独立 |
+| D02.4 | 旋转与坐标 | 4 种旋转表示、两种相对坐标约定、非零基座和 TCP 偏移。逐步比对原生末端目标 | `logs/gpu03.log` | 通过，XYZ 旧版独立 |
 | D02.5 | 双指开度与指令 | 2 种联动、开闭与中间值、越界、保持、重置。读回实际开度核对双指行程 | `inputs.json`、`logs/act04.log` | 通过，二值化有损 |
 | D02.6 | 双本体离线运动学 | 1,023 帧仿真 TCP 对照及 FK(IK)，比较两种前向后端，逐帧记录逆解误差与耗时分位数 | `logs/act04.log`、`logs/edge01.log` | 通过，保留原生在线逆解 |
 | D02.7 | 异常与恢复 | 奇异、不可达、非有限、越界、超速、超时、后续有效动作。两本体各 128 个贴限目标 | `logs/cpu04.log`、`logs/edge01.log` | 通过，未验证路径无碰撞 |
 | D02.8 | `maniskill-phase1` | A1–A8 共 16/16。8 组 ACT 更新与重载。旧 ACT 两种模式各 2/2，双本体原生回放各 2/2 | [验收矩阵](experiments/maniskill-simulation.md#八种动作组合)、`verification.json` | 通过，新配方完整训练归 D04 |
+| D03.1 | 块长 10、24、50，Panda、PiPER X 的关节与末端 | 4 组双路对照共 2,000 步。50 项 10 Hz 目标执行 5 秒，关节与 TCP 路径差为零。插件 10 Hz、采集 20 Hz，4 处声明一致。两种短训 ACT 均验证 50 Hz 至 100 Hz | `logs/gpu03.log`、`version02_cases.json`、`gpu03/plugin.json`、`test_slow_policy_targets_preserve_rotation_grip_and_duration` | 通过，真实 ACT 为 24 项 |
+| D03.2 | 定时请求、任务繁忙与外接跳步 | 随机对照 64 组共 64 万步。50/7 实时 10 秒有 70 次请求。5 Hz 加 300 ms 时，15 个计划时刻中发起 8 次，跳过 7 次 | `properties_ref.json`、`compare02/rates/`、`test_request_deadlines` | 通过，请求率不保证完成率 |
+| D03.3 | 旧刷新、显式 Hz 和外接调度器 | 三模式各 12 步，固定第 3 步返回时同步取 A0、异步取 A3。外接调度器 3 步来源为 0、0、2。与旧实现逐步对照 72 组、28,800 步一致 | `test_existing_refresh_trace`、`gpu03/plugin.json`、`legacy.json` | 通过，基础策略为整块替换 |
+| D03.4 | 过期、替换、保持与停止 | 1,240 组动作时间表，共 148,334 次取样。检查部分过期、整块失效、同步碰撞、异常返回、取消延迟和新回合隔离 | `logs/red08.log`、`logs/properties03.log`、`test_worker_shutdown_discards_tail_and_cancels_injected_delay` | 通过，无法强制抢占外部策略 |
+| D03.5 | 同种子空策略、脚本与旧 ACT | 正反序 22 个短回合，另测 7 组频率与延迟。核对 4,700 控制步、47,000 个物理步的截止时间，按模式记录 CPU 成本、相机和推理时序。另跑 8 个交替对照回合 | `compare02_pooled.json`、`cross_report.json`、`pooled.py` | 通过，共享机仍有超时 |
 | D05.1 | 默认特征和单独启用的旧实验 | 无红色、无任务真值、无计时字段的两种本体测试。另验两回合训练与推理特征、调换视角、重置、锚点扰动 | `test_default_act_uses_only_images_and_proprioception`、`test_optional_features_reset_and_match_training` | 通过 |
 | D05.2 | 两个有配置的真实 ACT 和定值样例 | 两组固定观测各做 5 项对照，共 20 个数组最大差 0。2 组新配方各更新一步并重载 | `before.npz`、`after2.npz`、`logs/train01.log` | 通过，初版单文件须重训 |
 | D05.3 | 两本体、两空间、两种表示 | 16/16 已知目标物理执行，8/8 组 ACT 更新重载，列错序、相机与动作空间冲突均拒绝 | `logs/accept01.log`、`logs/matrix02.log`、`train01/` | 通过，完整训练归 D04 |

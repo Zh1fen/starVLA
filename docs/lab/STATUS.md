@@ -12,9 +12,9 @@
 
 ## 已验证的范围
 
-- [ManiSkill 整改路线](maniskill-design.md#六阶段整改路线) 2026-12-29 [Phase 2.1 复核](experiments/maniskill-simulation.md#phase-21-复核)修复 9 个问题，标签 `maniskill-phase2.1`。42 个子项中 17 个通过、24 个待验收、1 个持续执行。A100 卡 2 通过 206 项，双本体固定预算回放 4/4，7 组画面与 600 个控制步的时序核对通过。PiPER X 第 150 步达到原生时限，回放到第 361 步只验证轨迹。旧 Panda ACT 步进与实时异步各 2/2，异步控制周期超时 26/600。未重新训练，[PiPER X 一步权重越界](experiments/maniskill-simulation.md#piper-x-短测为什么未执行手臂动作)仍需训练后复验。下一步按 Phase 3 拆分模型动作频率、推理调度与执行时钟。
+- [ManiSkill 整改路线](maniskill-design.md#六阶段整改路线) 2026-12-29 [Phase 3 实时时钟与异步执行](experiments/maniskill-simulation.md#phase-3-实时时钟与异步执行)已验收，标签 `maniskill-phase3`。42 个子项中 22 个通过、19 个待验收、1 个持续执行。A100 卡 2 通过 260 项，双本体跨频率物理对照 4/4、固定预算回放 4/4。Panda ACT 交替对照使用 5 Hz 请求、额外 60 ms 延迟，两个种子各重复两次。同步和异步都成功 4/4，保持步数为 609/1,200 和 20/1,200。异步所用图像更旧，来源图像年龄 p95 从 235 ms 增至 339 ms。另一次分进程测试出现接近 1 秒的渲染停顿。下一步按 Phase 4 核对数据、专家、配置和训练，PiPER X 的学习策略仍需训练后验收。
 - [ManiSkill 示范与回放](experiments/maniskill-simulation.md#原生示范整理与回放) 2026-12-27 核对。统一入口已支持官方运动规划、网页与设备遥操作、脚本和 ACT 采集、原生轨迹合并与回放、控制器转换、两种 LeRobot v3 配方。共核对 15 份数据集，桌面 Viewer 的真实拖拽尚未验证。见[使用说明](../../examples/simBenchmarks/ManiSkill/README.md#示范采集与回放)。
-- [ManiSkill Panda 与 ACT](experiments/maniskill-panda-act.md#maniskill-原生录制与无时间编码-act) 使用原生录制器取得 64 条反馈示范并验证回放。只用双 RGB 与 16 维本体状态，按动作块起点预测相对平移。20 个独立场景步进从 0/20 提高到 20/20，同一权重实时异步 20/20。尚未测试动态目标与额外延迟。另见[时间编码对照](experiments/maniskill-panda-act.md#相对动作的闭环纠偏)和[官方 PickCube 对照](experiments/maniskill-panda-act.md#官方-pickcube-对照)。
+- [ManiSkill Panda 与 ACT](experiments/maniskill-panda-act.md#maniskill-原生录制与无时间编码-act) 使用原生录制器取得 64 条反馈示范并验证回放。只用双 RGB 与 16 维本体状态，按动作块起点预测相对平移。20 个独立场景步进从 0/20 提高到 20/20，同一权重实时异步 20/20。这批 20 个种子没有额外延迟，尚未测试动态目标。另见[时间编码对照](experiments/maniskill-panda-act.md#相对动作的闭环纠偏)和[官方 PickCube 对照](experiments/maniskill-panda-act.md#官方-pickcube-对照)。
 
 - [LingBot-VLA v2 6B / RoboTwin](experiments/lingbot-v2-robotwin.md) 已完成模块重构。CPU 对照确认转换权重、单样本训练损失、教师特征和 50K 推理动作与重构前相同。此前已在 CPU 验证全参数更新和中断恢复，在 A100 单卡验证前向与反向。重构后尚未做 GPU 训练，双卡更新与恢复待验证。50K 的 A100 评测沿用重构前启动的模型服务。
 - [OpenPI π₀.₅ 快测](experiments/pi05-libero.md)已完成，四套等权平均 97.0%。该实验独立于 QwenGR00T 2B 基线，每任务次数也不同。

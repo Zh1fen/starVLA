@@ -16,7 +16,7 @@
 | 修改专家策略 | [Panda](experts/panda.py)、[PiPER X](experts/piper_x.py) |
 | 转换本体或调用规划器 | [资产转换](tools/prepare_piper_x.py)、[MPLib 规划](tools/plan.py) |
 | 修改公共执行接口 | [环境协议和控制结果](../../../starVLA/simulation/environment.py)、[闭环执行器](../../../starVLA/simulation/evaluator.py) |
-| 修改实时调度或渲染 | [时钟与动作队列](../../../starVLA/simulation/runtime.py)、[进程与帧管理](../../../starVLA/simulation/renderer.py)、[场景快照与相机](../../../starVLA/simulation/maniskill/rendering.py) |
+| 修改实时调度或渲染 | [时钟与推理线程](../../../starVLA/simulation/runtime.py)、[调度与动作缓冲](../../../starVLA/simulation/scheduling.py)、[时序统计](../../../starVLA/simulation/timing.py)、[进程与帧管理](../../../starVLA/simulation/renderer.py)、[场景快照与相机](../../../starVLA/simulation/maniskill/rendering.py) |
 | 修改策略加载或评测 | [ACT 适配](../../../starVLA/simulation/policy/act.py)、[旧 Panda 实验](../../../starVLA/simulation/policy/legacy.py) |
 
 [ManiSkill 后端](../../../starVLA/simulation/maniskill/)负责[插件注册](../../../starVLA/simulation/maniskill/registry.py)、[原生控制与物理回调](../../../starVLA/simulation/maniskill/environment.py)、原生轨迹和 RGB 渲染。公共执行器只使用环境接口。每个回合由采集或筛选入口重置主场景一次，按需恢复轨迹初态，再构建控制器。每次控制调用只下发一次原生动作，后端逐物理子步驱动时钟。录制时由原生录制器负责关闭底层环境。
@@ -99,7 +99,7 @@ E=examples/simBenchmarks/ManiSkill
 | 任务与本体 | 用 `env_id`、`robot`、`control`。额外构造参数放在 `env_kwargs`，例如 `SceneManipulation-v1` 可指定 `scene_builder_cls` |
 | 视角 | 默认按环境注册顺序读取全部 RGB。可设置 `cameras: {front: base_camera, wrist: hand_camera}` 选择并命名，统一用 `size` 设置正方形分辨率 |
 | 数据与动作 | 按机器人顺序拼接所有关节，再拼接可用的末端位姿。多机器人动作按 Gym Dict 空间顺序展平，执行前还原。等待时增量归零，绝对位置保持。自定义控制器可以提供 `neutral_action` 数组和 `hold_indices` 下标 |
-| 新策略 | `policy: my_package.policy:make_policy`。工厂接收 `(env, cfg)`，返回可调用对象。输入包含 `image`、`state`、`step` 与时间戳，输出形状为 `[horizon, len(cfg["action_names"])]`。实时推理线程不得直接读写物理环境 |
+| 新策略 | `policy: my_package.policy:make_policy`。工厂接收 `(env, cfg)`，返回可调用对象。输入包含 `image`、`state`、`step` 与时间戳，输出为 `[horizon, dim]`。默认维度是原生动作列数，带解码器的策略见[时间尺度](#分开设置动作采样和推理频率)。实时推理线程不得直接读写物理环境 |
 | 新任务、场景或机器人 | 在自己的 Python 模块中使用 ManiSkill 的 `register_env`、`register_scene_builder`、`register_agent`，再用 `modules: [my_package.tasks]` 或 `--module my_package.tasks` 在两个进程导入。新机器人通过下文的桌面适配接口声明初始姿态和专家。其他任务沿用各自的本体约束 |
 
 运行器使用 `env.step` 推进原生任务，保留原有物理钩子，只有本类或实例显式声明 `starvla_fixed_horizon = True` 的单臂任务且配置 `stop_on_done: false` 时才用固定步数路径，逐步执行物理钩子、递增环境计数，只在末步计算成功。Panda 托盘默认使用此路径。自定义桌面通过 YAML 开启。多臂 Dict 经过正常的动作还原和 `env.step`。固定预算或动作回放可用 `stop_on_done: false` 继续执行，日志仍保留到达原生时限的 `truncated` 标记。超过原生时限的结果仅用于该固定预算。实时适配要求存在本体状态、可恢复的场景快照、连续 Box 或多臂 Dict 动作及 RGB 相机。自定义任务若有未被物理快照记录的外观或内部状态，需自行同步并验证回放。需要原生向量环境、自定义观测模式或其他仿真后端时，使用以下 Python 接口，返回 Gym 包装器。这个入口不包含 StarVLA 的实时时钟。
@@ -212,21 +212,45 @@ OUT=playground/Checkpoints/experiments/$ID
 
 | 模式 | 物理时钟 | 策略请求与动作 |
 |---|---|---|
-| `step` | 等待策略与相机，按仿真步推进 | 每隔 refresh 个控制步请求新动作块 |
+| `step` | 等待策略与相机，按仿真步推进 | 按请求时间表调用策略，收到结果再执行 |
 | `realtime_sync` | 按真实时间推进 | 发请求后保持控制目标，结果到达从第一项开始执行 |
 | `realtime_async` | 按真实时间推进 | 发请求后继续消费旧动作块，按发起步丢弃过期前缀，再替换剩余动作 |
 
-- `--delay-ms` 是每次请求附加的固定等待。控制频率 50 Hz 时，24 步动作覆盖 480 ms。异步模式中超出覆盖范围的动作块会被全部丢弃。
+- `--delay-ms` 是每次请求附加的固定等待。动作采样频率 50 Hz 时，24 项预测覆盖 480 ms。异步模式中超出覆盖范围的动作块会被全部丢弃。
 - 每次最多一个在途推理。动作耗尽时末端增量归零或保持关节位置，维持最近夹爪目标。实时模式可能发生时钟抖动。平均实时倍率接近 1 仍要检查超时次数。
 - `pd_ee_delta_pose` 使用按初始位置生成的脚本专家，7 维归一化末端位姿增量和夹爪指令。建议保留默认 refresh=6。改变刷新间隔或加入高延迟会改变开环轨迹。
 - `pd_joint_pos` 用 MPLib 预先生成 7 维绝对关节目标加夹爪指令。规划发生在计时前。未指定 --steps 时，专家回合会按需延长以执行完整轨迹。两种控制格式应分别建数据集和训练。
 - 默认 Panda 单环境的策略看到双视角和 16 维机器人状态，包括 7 个关节位置、两个指关节位置、末端 xyz 和 wxyz。脚本和规划专家单独使用物体初始真值。
 
+### 分开设置动作采样和推理频率
+
+以 Panda 为例，一条 24 项、50 Hz 的预测覆盖 480 ms。若每 200 ms 请求一次，两个动作块有 280 ms 重叠。第 0 步请求，第 3 步拿到结果时，同步模式下发 A0，异步模式下发 A3。时间原点均以仿真控制步计，实际耗时见回合日志。
+
+```bash
+# 无需权重即可检查请求频率和超时。评测 ACT 时加 --checkpoint "$WEIGHTS"。
+"$PY" -m examples.simBenchmarks.ManiSkill.run --mode realtime_async \
+    --inference-hz 5 --delay-ms 60 --clock-wait hybrid --no-video
+```
+
+| 参数 | 含义与限制 |
+|---|---|
+| `--horizon H`、`--action-hz A` | 每块 H 项，每秒 A 项。ACT 从权重配置的 `framework.chunk_size` 和训练数据 `fps` 读取，显式传参只能校验。内置逐步脚本按控制周期生成指令。 |
+| `--control-hz C` | 每秒下发 C 次控制命令。改频时按原预算秒数向上取整到控制步，显式 `--steps` 优先。原生任务时限独立。Panda 增量抓放脚本按 50 Hz 标定。 |
+| `--inference-hz I` | 目标请求率，允许小数，范围为 (0, C]。第 n 次计划请求在第 `ceil(n × C / I)` 步，n 从 0 开始。50/7 的间隔为 7 或 8 步。忙时跳过当次请求，下一次仍按原时间表。在同步模式中，若接收和请求发生在同一步，优先执行 A0。 |
+| `--refresh N` | 原有按控制步刷新的方式。默认 Panda 为 6 步，异步从发起步算，同步从接收步算。显式 `inference_hz` 会去掉内置的默认值。自写 YAML 和命令行合计只选一种，不能同时给出两项。 |
+| `--camera-hz`、`physics_hz` | 相机频率不超过 C。物理频率由任务配置或轨迹提供，必须为 C 的整数倍。相机、物理、动作、控制频率均为正整数。 |
+
+A 不能高于 C。A 低于 C 时，对解码后的关节或末端绝对目标做零阶保持。第 k 步选取 `floor((k − origin) × A / C)`，每次下发前按最新实测状态重算控制量，相对动作仍以本次请求的状态为锚点。10 Hz 的 50 个目标在 50 Hz 下覆盖 250 个控制步。原生增量、混合指令及旧版同频 ACT 不允许这样重采样。录制的 LeRobot 行频率为 C，策略输出的 A 单独保存在 `action_spec` 中。
+
+策略可声明 `policy.action_spec = ActionSpec(horizon=50, action_hz=10, dim=7)`，维度须匹配解码器或原生动作布局。使用自定义调度算法时，从 [scheduling.py](../../../starVLA/simulation/scheduling.py) 导入 `ActionSpec` 和 `Scheduler`，继承后按需重写 `request(k, busy)`、`accept(source, chunk, k)`、`take(k)`，用 `--scheduler my_package.planner:MyScheduler` 加载。Python 入口可传 `scheduler_factory=MyScheduler`。示例见[外接插件](../../../tests/fixtures/maniskill_lab.py)。原生回放逐行读取动作，整回合专家按自身逻辑执行，两者都不接受自定义调度器。
+
+控制线程每步轮询一次结果，最多一个请求在途。回合结束时丢弃尾部输出，取消尚未结束的注入等待，并等待已进入的策略调用结束。外接策略应自行限制阻塞时间。默认算法只做过期判断和整块替换，尚未实现 RTC。
+
 ## 实时时钟与独立渲染
 
 物理步按单调时钟的绝对时间调度。默认第 `n` 个物理步（从 0 开始）最早在 `start + n / 500` 开始。上一步完成后，主进程可以提前读取已有观测、选择动作并计算控制目标，真正推进 PhysX 前再等到该步的时间。发生延迟时照常补齐物理步，后续截止时间保持不变。控制循环以物理步计数，推理在工作线程执行。长时间的主进程停顿仍然会影响控制和物理，不能保证硬实时。
 
-三种模式均使用同一套 ManiSkill 原生控制器，Panda 托盘任务的末端位姿增量控制在计时前预热逆解。新记录包含 `controller_classes`。加载带该字段的 ACT 权重或回放新轨迹时校验控制器类名。旧权重没有此字段时仍可加载，无法追溯旧实现。实时运行受 CPU 负载影响，请重新测量超时，避免沿用旧版本数据。
+三种模式均使用同一套 ManiSkill 原生控制器。为已验证的单臂末端控制器配置环境时，后端用当前位姿和关节副本调用一次原生逆解。该步骤在计时前完成，不下发动作或推进物理。`config.json` 的 `ik_warmup_ok` 表示这次求解是否返回有限结果，关节控制和没有本体描述的控制器省略该字段。执行中的逆解保护仍以一个控制周期为期限。新记录包含 `controller_classes`。加载带该字段的 ACT 权重或回放新轨迹时校验控制器类名。旧权重没有此字段时仍可加载，无法追溯旧实现。实时运行受 CPU 负载影响，请重新测量超时，避免沿用旧版本数据。
 
 采样落在控制周期中间时，在该物理步的 `_after_simulation_step` 之后拍摄。落在末子步时，等任务的 `_after_control_step` 完成再拍摄，仍使用该物理步编号。物理步超时在物理回调结束时统计，控制周期超时包含步末场景更新。
 
@@ -235,7 +259,7 @@ OUT=playground/Checkpoints/experiments/$ID
 ### 共享机器上的时序选项
 
 - `--rgb-readback auto` 默认对单环境 CPU 物理、`sapien_cuda` 渲染、标准 `minimal` RGB 相机使用 SAPIEN 的 Vulkan 主机读回，直接将颜色通道复制到共享内存。其他配置保留 ManiSkill 原生观测。可用 `native` 做对照，或用 `host` 强制要求主机读回，不满足条件时会报错。每回合的 `rgb_readback` 记录实际路径，`camera_requests` 包括首帧和跳过的拍摄。
-- `--clock-wait sleep` 是默认值。Linux 上有空闲 CPU 核心时可用 `--clock-wait yield`，在物理步开始前的最后 2 ms 循环让出时间片并检查时钟。500 Hz 下主线程可能占用接近一个逻辑核。物理和控制截止时间保持不变，步进模式忽略等待方式。做算法对比时固定这两个选项，并核对实际读回方式。
+- `--clock-wait sleep` 是默认值。Linux 上有空闲 CPU 核心时可用 `--clock-wait yield`，在物理步开始前的最后 2 ms 循环让出时间片并检查时钟。500 Hz 下主线程可能占用接近一个逻辑核。`--clock-wait hybrid` 在每个控制周期前半段使用 `sleep`，后半段使用 `yield`，用于折中 CPU 成本和唤醒延迟。物理和控制截止时间保持不变，步进模式忽略等待方式。对比算法时固定读回方式和等待方式，并核对实际读回路径。
 - YAML 对应字段为 `rgb_readback` 和 `clock_wait`。下面的双相机示例在既有的仿真环境中运行，先选择获准使用的显卡。
 
 ```bash
@@ -456,10 +480,14 @@ CKPT=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint
 
 ## 产物与复核
 
-单次运行默认写入 `playground/Checkpoints/experiments/maniskill_*`。上面的示例用 `--output` 将采集日志、ACT 权重和回测结果分别写入同一实验下的 `collect/`、`act/` 和 `eval/`。config.json 记录运行参数，results.json 按完成的回合更新。每回合的 MP4 左边为外部视角，右边为腕部视角。对应 JSON 中 camera、inference 和 control 使用同一单调时钟，source=-1 表示该步没有可用策略动作。physics_overruns 统计物理步晚于 2 ms 预算的次数，control_overruns 统计超过 20 ms 控制截止时间的次数（按默认频率）。requests、accepted、expired 分别记录发起的请求、已接收的动作块及过期动作步数。inference_ms 统计已接收请求的耗时（含注入延迟）。image_age_ms 统计观测时图像的年龄，action_image_age_ms 统计手臂接受目标时其来源图像的年龄，排除等待与手臂拒绝。首帧也计入 frames，dropped 统计渲染进程繁忙时主动跳过的快照。
+单次运行默认写入 `playground/Checkpoints/experiments/maniskill_*`。上面的示例用 `--output` 将采集日志、ACT 权重和回测结果分别写入同一实验下的 `collect/`、`act/` 和 `eval/`。config.json 记录运行参数，results.json 按完成的回合更新。每回合的 MP4 左边为外部视角，右边为腕部视角。对应 JSON 中 camera、inference 和 control 使用同一单调时钟，source=-1 表示该步没有可用策略动作。physics_overruns 统计物理步晚于 2 ms 预算的次数，control_overruns 统计超过 20 ms 控制截止时间的次数（按默认频率）。requests、accepted、expired 分别记录发起的请求数、已接收的动作块数及过期的预测样本数。inference_ms 统计已接收请求的耗时（含注入延迟）。image_age_ms 统计观测时图像的年龄，action_image_age_ms 统计手臂接受目标时其来源图像的年龄，排除等待与手臂拒绝。首帧也计入 frames，dropped 统计渲染进程繁忙时主动跳过的快照。
 
 ### 如何看时序
 
+- `config.json` 的 `timing_sources` 记录时序字段来源。每个回合的 `stats.action_spec` 包含有效块长、动作频率、预测维度、覆盖秒数和采样方式。逐步查看 `control[].source` 与 `action_index`，可定位到请求控制步和块内第几项。无可用动作时分别为 −1 和 `null`。
+- `requests` 列出每次实际请求，`missed` 记录错过的计划请求，原因包括工作线程繁忙 `busy`、同步首项优先 `first_action` 和外部调用跳步 `skipped_control`。`stats.request_slots = requests + missed_requests`，其中右侧两项是统计计数。按控制环结束时刻划分 `completed_requests` 和 `inflight_at_end`。已完成但未被轮询的结果也可能没有采用。发起率、完成率和手臂采用率 `requested_hz`、`completed_hz`、`applied_hz` 均以仿真秒数为分母。
+- 实时模式的 `physics.started` 和 `ended` 可用于重算物理步间隔与耗时。控制步结束超过计划截止时刻的部分记入 `control_late_ms`。另存物理、控制、相机和请求的实际间隔分位数。比较 CPU 开销时用 `cpu_control_s / wall_seconds` 估计控制线程占用的逻辑核数，`cpu_process_s` 含进程内其他线程，不含独立渲染进程。
+- `queue_ms` 从提交到工作线程开始，统计控制环结束前完成的请求。后续注入、计算和采用的统计样本范围不同，不能直接把各段的 p95 相加。
 - `control` 中的 `observed`、`issued`、`applied`、`end` 分别记录观测就绪、选出动作、该动作对应的第一个物理步即将开始、控制周期计算完成的时刻。此前版本的 `applied` 对应现在的 `issued`。新采集的 LeRobot 数据仍保留原有字段，跨版本分析时注意 `applied_s` 的含义变化。
 - `physics_late_ms` 是物理步结束超过截止时间的时长，`action_late_ms` 是动作首个物理步相对计划开始时间的延迟。准时计为零。两者分别统计 p50、p95、p99 和最大值。
 - `camera` 中的 `captured`、`rendered`、`available` 分别记录开始取快照、写完共享内存、主进程拿到图像的时刻。`render_ms` 与 `camera_ms` 均从开始取快照计时，分别到后两个时刻为止，排除首帧。用 `(episode_id, frame_id)` 对应 `control` 与 `camera`，检查 `frame_tick == camera.tick` 和 `available <= observed`，再计算 `observed - captured`，可以得到控制步真正使用的图像年龄。
