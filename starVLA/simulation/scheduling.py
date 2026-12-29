@@ -1,0 +1,169 @@
+"""以整数控制步表示仿真时间。请求调度与动作采样各有独立的时间原点。"""
+from dataclasses import dataclass
+from fractions import Fraction
+from math import isfinite
+
+import numpy as np
+
+
+def positive_int(name, value):
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} 必须是正整数")
+    return value
+
+
+def validate_rates(cfg):
+    control = positive_int("control_hz", cfg["control_hz"])
+    physics = positive_int("physics_hz", cfg["physics_hz"])
+    camera = positive_int("camera_hz", cfg["camera_hz"])
+    if physics % control or camera > control:
+        raise ValueError("physics_hz 必须整除成控制周期，camera_hz 不能超过 control_hz")
+    if "action_hz" in cfg and positive_int("action_hz", cfg["action_hz"]) > control:
+        raise ValueError("action_hz 高于 control_hz 会丢失动作，请调整控制频率")
+    if "horizon" in cfg:
+        positive_int("horizon", cfg["horizon"])
+    request_rate(cfg, control)
+
+
+def request_rate(cfg, control):
+    """None 表示旧式按 refresh 步相对刷新。显式 Hz 模式使用有理数时间表。"""
+    if "inference_hz" not in cfg:
+        positive_int("refresh", cfg["refresh"])
+        return None
+    if "refresh" in cfg:
+        raise ValueError("不能同时指定 refresh 和 inference_hz")
+    rate = cfg["inference_hz"]
+    if type(rate) not in (int, float) or not isfinite(rate) or not 0 < rate <= control:
+        raise ValueError("inference_hz 必须为正数且不超过 control_hz")
+    return Fraction(str(rate)) / control
+
+
+@dataclass(frozen=True)
+class ActionSpec:
+    """策略输出为 [horizon, dim]。action_hz 来自训练示范，dim 是解码前的列数。"""
+
+    horizon: int
+    action_hz: int
+    dim: int
+
+    def __post_init__(self):
+        for key in ("horizon", "action_hz", "dim"):
+            positive_int(key, getattr(self, key))
+
+    def check(self, cfg, dim):
+        if self.dim != dim:
+            raise ValueError("策略输出维度与动作解码器或原生布局不匹配")
+        if self.action_hz > cfg["control_hz"]:
+            raise ValueError("action_hz 高于 control_hz，不能无损下发全部动作")
+        for key in ("action_hz", "horizon"):
+            origin = cfg.get("timing_sources", {}).get(key)
+            if (key == "action_hz" or origin in ("yaml", "cli")) and key in cfg:
+                if positive_int(key, cfg[key]) != getattr(self, key):
+                    raise ValueError(f"{key} 与策略声明冲突")
+
+    def metadata(self, control):
+        return dict(horizon=self.horizon, action_hz=self.action_hz, dim=self.dim,
+                    interval_s=1/self.action_hz, duration_s=self.horizon/self.action_hz,
+                    resampling="identity" if self.action_hz == control else "hold_target")
+
+
+class ActionBuffer:
+    """只保留当前块。按样本起效的第一个控制步建索引，空间上限为 H。"""
+
+    def __init__(self, spec, control_hz):
+        self.spec = spec
+        self.control = control_hz
+        self.slots = {}
+        self.origin = 0
+
+    def index(self, k):
+        # 用绝对步差计算，部分过期的一个采样周期仍可使用。
+        return (k-self.origin)*self.spec.action_hz // self.control
+
+    def tick(self, i):
+        return self.origin + (i*self.control + self.spec.action_hz-1)//self.spec.action_hz
+
+    def replace(self, chunk, source, origin, k):
+        if not 0 <= source <= origin <= k or len(chunk) != self.spec.horizon:
+            raise ValueError("动作块长度或起始步无效")
+        self.origin = origin
+        expired = min(self.index(k), len(chunk))
+        self.slots.clear()
+        for i in range(expired, len(chunk)):
+            self.slots[self.tick(i)] = chunk[i], source
+        return expired
+
+    def take(self, k):
+        i = self.index(k)
+        tick = self.tick(i)
+        item = self.slots.get(tick)
+        if item is None:
+            return None
+        if self.tick(i+1) <= k+1:
+            del self.slots[tick]
+        # 同一绝对目标可能使用多次，防止自定义下发转换原地改写缓冲。
+        target, source = item
+        return target.copy(), source, i
+
+
+class Scheduler:
+    """默认单请求调度器。子类可重写发起、接收与取样规则，不接触渲染或模型线程。"""
+
+    def __init__(self, cfg, spec):
+        self.mode = cfg["mode"]
+        self.control = positive_int("control_hz", cfg["control_hz"])
+        self.buffer = ActionBuffer(spec, self.control)
+        self.rate = request_rate(cfg, self.control)
+        self.refresh = cfg.get("refresh")
+        self.next_request = 0
+        self.missed = []
+        self._slot = 0
+        self._accepted = None
+
+    def request(self, k, busy):
+        if k < self.next_request:
+            return False
+        if self.rate is not None:
+            # 第 n 个请求在 ceil(n * control_hz / inference_hz) 发出。
+            p, q = self.rate.numerator, self.rate.denominator
+            slot = k*p//q
+            for skipped in range(self._slot, slot):
+                self.missed.append(dict(step=(skipped*q+p-1)//p, slot=skipped, reason="skipped_control"))
+            self._slot = slot+1
+            self.next_request = (self._slot*q+p-1)//p
+            # 同步模式收到新块的当步必须先执行 A0，不能再次清空它。
+            conflict = self.mode == "realtime_sync" and self._accepted == k
+            if busy or conflict:
+                self.missed.append(dict(step=k, slot=slot, reason="busy" if busy else "first_action"))
+                return False
+        if busy:
+            return False
+        if self.mode == "realtime_sync":
+            self.buffer.slots.clear()
+        return True
+
+    def accept(self, source, chunk, k):
+        origin = source if self.mode == "realtime_async" else k
+        expired = self.buffer.replace(chunk, source, origin, k)
+        self._accepted = k
+        if self.rate is None:
+            self.next_request = origin+self.refresh
+        return dict(origin=origin, expired=expired)
+
+    def take(self, k):
+        return self.buffer.take(k)
+
+
+class Hold:
+    """无动作时只维持布局明确指定的绝对量，其余通道使用初始中性值。"""
+
+    def __init__(self, layout):
+        self.value = np.array(layout["neutral"], dtype=np.float32, copy=True)
+        self.keep = np.asarray(layout["keep"], dtype=bool)
+        if self.value.ndim != 1 or not self.value.size or self.keep.shape != self.value.shape:
+            raise ValueError("动作保持掩码与初始动作必须是同长度的非空向量")
+        if not np.isfinite(self.value).all():
+            raise ValueError("初始动作必须有限")
+
+    def remember(self, action):
+        self.value[self.keep] = action[self.keep]

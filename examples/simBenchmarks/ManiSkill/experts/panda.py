@@ -163,6 +163,8 @@ class PushExpert:
     def __init__(self, env, cfg):
         if cfg["env_id"] != "PushCube-v1" or cfg["robot_type"] != "panda" or cfg["actual_control"] != "pd_ee_delta_pose":
             raise ValueError("推块专家仅支持 Panda + PushCube-v1 + pd_ee_delta_pose")
+        if cfg["control_hz"] != 50:
+            raise ValueError("Panda 推块增量脚本按 50 Hz 设计，请使用匹配的控制频率")
         self.horizon = cfg["horizon"]
         self.position = env.obj.pose.sp.p.copy()
         self.goal = env.goal_region.pose.sp.p.copy()
@@ -184,6 +186,8 @@ class PushExpert:
 def pick_expert(env, cfg):
     if cfg["env_id"] != PICK or cfg["actual_control"] not in ("pd_joint_pos", "pd_ee_delta_pose"):
         raise ValueError("抓放专家要求 StarVLA 抓放任务及对应的关节或笛卡尔控制")
+    if cfg["actual_control"] == "pd_ee_delta_pose" and cfg["control_hz"] != 50:
+        raise ValueError("Panda 抓放增量脚本按 50 Hz 设计，请使用匹配的控制频率")
     cls = JointExpert if cfg["actual_control"] == "pd_joint_pos" else Expert
     return cls(env, cfg["horizon"])
 
@@ -192,4 +196,6 @@ def panda_table_expert(env, cfg):
     if (env.objective not in ("place", "lift") or cfg["actual_control"] != "pd_ee_delta_pose"
             or env.item.get("shape", "box") != "box" or list(env.item["half_size"]) != [.02]*3):
         raise ValueError("桌面 Panda 专家仅支持末端位姿增量控制下的 4 cm 方块抓放和抬升")
+    if cfg["control_hz"] != 50:
+        raise ValueError("Panda 桌面增量脚本按 50 Hz 设计，请使用匹配的控制频率")
     return Expert(env, cfg["horizon"])

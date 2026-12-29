@@ -615,3 +615,91 @@ def test_large_snapshot_timeout_includes_startup_and_send(mode, handshake, monke
             gate.set()
     assert not camera.worker.is_alive()
     assert not any(t.name.startswith("simulation-render") for t in threads())
+
+
+@pytest.mark.parametrize("mode", ["step", "realtime_sync", "realtime_async"])
+def test_trace_recomputes_deadlines_and_effective_rates(mode):
+    from starVLA.simulation.evaluator import run_episode
+    cfg = _camera_config(mode, steps=19, delay_ms=3, inference_hz=7)
+    del cfg["refresh"]
+    cfg.update(physics_hz=100, control_hz=50, camera_hz=25)
+    env = _Scene()
+
+    def two_substeps(action):
+        env.steps += 1
+        for _ in range(2):
+            env.clock.wait()
+            env.clock.finish()
+        return env.result
+
+    env.step = two_substeps
+    with closing(env), closing(Camera(_Replica, cfg)) as camera:
+        stats, trace, frames = run_episode(env, camera, cfg, lambda obs: np.ones((4, 2)), 16)
+    assert len(frames) == 19
+    assert stats["request_slots"] == stats["requests"]+stats["missed_requests"] == 3
+    assert stats["requests"] == stats["completed_requests"] + stats["inflight_at_end"]
+    assert len(trace["requests"]) == stats["requests"]
+    assert len(trace["inference"]) == stats["accepted"] <= stats["completed_requests"]
+    assert stats["requested_hz"] == pytest.approx(stats["requests"]/stats["sim_seconds"])
+    assert stats["applied_hz"] == pytest.approx(stats["applied_chunks"]/stats["sim_seconds"])
+    for event in trace["inference"]:
+        assert event["submitted"] <= event["start"] <= event["policy_start"] <= event["policy_end"] <= event["end"]
+    for row in trace["control"]:
+        if row["source"] == -1:
+            assert row["action_index"] is None
+        else:
+            source = next(event for event in trace["inference"] if event["step"] == row["source"])
+            assert 0 <= row["action_index"] == row["step"]-source["origin"] < 4
+    if mode == "step":
+        assert not trace["physics"]["started"] and stats["control_overruns"] is None
+    else:
+        assert stats["cpu_process_s"] >= stats["cpu_control_s"] >= 0.
+        assert stats["control_late_ms"]["max"] >= 0.
+        starts, ends = (np.array(trace["physics"][k]) for k in ("started", "ended"))
+        assert len(starts) == len(ends) == 38
+        assert np.all(ends >= starts)
+        assert np.allclose(starts[::2], [r["applied"] for r in trace["control"]], rtol=0, atol=1e-9)
+        late = ends - (trace["start"]+np.arange(1, 39)/100)
+        assert (late > 0).sum() == stats["physics_overruns"]
+        assert stats["physics_late_ms"]["p95"] == pytest.approx(np.percentile(late.clip(0.)*1000, 95))
+        assert stats["control_overruns"] == sum(
+            r["end"] > trace["start"]+(r["step"]+1)/50 for r in trace["control"])
+        assert stats["camera_interval_ms"]["p50"] > 0 and stats["queue_ms"]["p50"] >= 0
+
+
+def test_stop_with_inflight_and_reset_cannot_leak():
+    from starVLA.simulation.evaluator import run_episode
+    cfg = _camera_config("realtime_async", steps=2, delay_ms=10000)
+    cfg.update(physics_hz=50, control_hz=50, camera_hz=25)
+    with closing(_Scene()) as env, closing(Camera(_Replica, cfg)) as camera:
+        def predict(obs):
+            return np.full((4, 2), .6)
+
+        stats, trace, _ = run_episode(env, camera, cfg, predict, 1)
+        assert stats["holds"] == 2 and stats["inflight_at_end"] == stats["requests"] == 1
+        assert stats["completed_requests"] == stats["accepted"] == 0
+        assert trace["requests"][0]["status"] == "cancelled"
+        env.reset(2)
+        stats, trace, _ = run_episode(env, camera, dict(cfg, mode="step", delay_ms=0), predict, 2)
+        assert stats["accepted"] == 1 and stats["holds"] == 0
+        assert [r["action_index"] for r in trace["control"]] == [0, 1]
+
+
+def test_hybrid_wait_never_enters_last_window_early(monkeypatch):
+    from starVLA.simulation import runtime
+    now = [0.]
+    sleeps = []
+
+    def wait(dt):
+        sleeps.append(dt)
+        now[0] += dt
+
+    monkeypatch.setattr(runtime, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(runtime, "sleep", wait)
+    monkeypatch.setattr(runtime.os, "sched_yield", lambda: now.__setitem__(0, now[0]+.00005), raising=False)
+    clock = Clock(dict(config(), clock_wait="hybrid"), None)
+    clock.wait()
+    clock.finish()
+    clock.wait()
+    assert len(sleeps) == 1 and 0 < sleeps[0] < .002
+    assert .002 <= now[0] < .002051

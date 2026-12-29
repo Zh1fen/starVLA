@@ -168,7 +168,8 @@ class Trajectories:
         """动作和物理参数跟随原始轨迹，渲染设备与插件由运行方指定。"""
         cfg = dict(self.recorded)
         for key in ("modules", "policy", "render_device", "checkpoint", "dataset", "replay",
-                    "teleop_port", "teleop_input", "attempts", "per_cell", "fixed_steps", "reset_options"):
+                    "teleop_port", "teleop_input", "attempts", "per_cell", "fixed_steps", "reset_options",
+                    "inference_hz", "action_hz", "timing_sources", "action_spec"):
             cfg.pop(key, None)
         if self.native and not self.recorded:
             kwargs = dict(self.env_info.get("env_kwargs") or {})

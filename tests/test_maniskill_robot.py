@@ -774,3 +774,116 @@ def test_act_validates_native_dataset_without_kinematic_spec(tmp_path, monkeypat
     else:
         with pytest.raises(ValueError):
             train.Demonstrations(tmp_path, cfg)
+
+
+@pytest.mark.parametrize("uid", ROBOTS)
+@pytest.mark.parametrize("space", ["joint", "eef"])
+@pytest.mark.parametrize("rep", ["relative", "absolute"])
+def test_slow_policy_targets_preserve_rotation_grip_and_duration(uid, space, rep):
+    """10 Hz 的目标按 50 Hz 伺服。跟随目标后应重新计算剩余增量，不会重复运动。"""
+    from contextlib import closing
+    from starVLA.simulation.scheduling import ActionSpec
+
+    robot_model = robot(uid)
+    x = sample(robot_model)
+    n = robot_model.dof
+    fmt = ActionFormat(space, rep)
+    spec = describe(robot_model, fmt.controller, 50, BASE)
+    codec = ActionCodec(spec, fmt)
+    start = inverse(pose_matrix(spec["world_from_base"])) @ pose_matrix(x[-7:])
+    t = np.arange(1, 51)*.001
+    grip = np.where(t < .025, -.6, .8)[:, None]
+    joint = space == "joint"
+    if joint:
+        targets = np.column_stack([x[:n]+t[:, None], grip])
+    else:
+        dp = np.stack((t, -.2*t, np.zeros_like(t)), axis=1)
+        rot = rotation_matrix(dp*.7, "rotvec") @ start[:3, :3]
+        targets = np.column_stack([pose_vector(transform(start[:3, 3]+dp, rot)), grip])
+    block = codec.encode(targets, x)
+
+    def predict(obs):
+        return block
+
+    predict.action_spec = ActionSpec(50, 10, codec.dim)
+    predict.codec = codec
+    cfg = dict(mode="step", delay_ms=0, control_hz=50, inference_hz=.2)
+    width = n if joint else 6
+    layout = dict(neutral=np.r_[x[:n] if joint else np.zeros(6), 1.], keep=[joint]*width+[True],
+                  low=-np.inf, high=np.inf)
+    y = x.copy()
+    with closing(Actions(predict, cfg, layout)) as actions:
+        for k in range(250):
+            i = k//5
+            cmd, source = actions.get(dict(step=k, state=x, current_state=y.copy(), state_tick=k*10))
+            assert source == 0 and actions.action_index == i
+            assert cmd[-1] == pytest.approx(grip[i, 0])
+            if joint:
+                y[:n] = cmd[:n]
+                np.testing.assert_allclose(y[:n], targets[i, :n], atol=1e-6, rtol=0)
+            else:
+                if k % 5:
+                    np.testing.assert_allclose(cmd[:6], 0., atol=2e-6, rtol=0)
+                actual = native_targets(spec, y[None], cmd[None])[0]
+                np.testing.assert_allclose(pose_matrix(actual[:7]), pose_matrix(targets[i, :7]),
+                                           rtol=0, atol=1e-6)
+                y[-7:] = pose_vector(pose_matrix(spec["world_from_base"]) @ pose_matrix(actual[:7]))
+        assert not actions.queue and actions.requests == 1 and not actions.guard.counts
+
+
+@pytest.mark.parametrize("uid", ROBOTS)
+def test_model_clock_and_servo_clock_have_different_specs(uid, tmp_path, monkeypatch):
+    import sys
+    import torch
+    from omegaconf import OmegaConf
+    from starVLA.simulation.policy import load_policy
+
+    r = robot(uid)
+    mode = "pd_ee_delta_pose"
+    names = [f"joint_{i+1}" for i in range(r.qdim)] + ["tcp_x", "tcp_y", "tcp_z", "qw", "qx", "qy", "qz"]
+    live = dict(robot_type=uid, control_hz=50, actual_control=mode, physics_hz=500,
+                state_names=names, action_names=[f"arm_{i}" for i in range(6)]+["gripper_0"],
+                robot_spec=describe(r, mode, 50, BASE), size=32, alignment="latest",
+                cameras={"front": "camera"}, horizon=24, timing_sources={"horizon": "default"})
+    recorded = dict(live, control_hz=10, robot_spec=describe(r, mode, 10, BASE))
+    data = dict(simulation=recorded, action=dict(space="eef"), alignment="latest", fps=10, stats=None)
+    fw = dict(chunk_size=50, action_dim=10, state_dim=len(names), image_keys=["front"], image_size=[32, 32])
+    ckpt = tmp_path/"model.pt"
+    torch.save({}, ckpt)
+
+    class Model:
+        def __init__(self, cfg):
+            assert cfg.framework.chunk_size == 50
+
+        def load_state_dict(self, weights, strict):
+            assert strict
+
+        def to(self, device):
+            return self
+
+        def eval(self):
+            return self
+
+    monkeypatch.setitem(sys.modules, "starVLA.model.framework.VM4A.ACT", SimpleNamespace(ACT=Model))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    def save():
+        OmegaConf.save(OmegaConf.create(dict(framework=fw, datasets=dict(vla_data=data))), tmp_path/"config.yaml")
+    save()
+    policy = load_policy(ckpt, live)
+    assert policy.action_spec.horizon == live["horizon"] == 50
+    assert policy.action_spec.action_hz == live["action_hz"] == 10
+    assert policy.codec.spec["dt"] == .02 and live["control_hz"] == 50
+    for key, value in (("horizon", 24), ("action_hz", 50)):
+        wrong = dict(live, timing_sources={key: "cli"}, **{key: value})
+        with pytest.raises(ValueError, match=key):
+            load_policy(ckpt, wrong)
+    data["fps"] = 5
+    save()
+    with pytest.raises(ValueError, match="帧率"):
+        load_policy(ckpt, live)
+    data["fps"] = 10
+    del data["action"]
+    fw["action_dim"] = 7
+    save()
+    with pytest.raises(ValueError, match="频率"):
+        load_policy(ckpt, live)

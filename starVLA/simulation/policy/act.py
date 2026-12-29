@@ -3,6 +3,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..scheduling import ActionSpec
 from ..robot.embodiment import check_guard_version, check_interface, validate_layout
 from . import legacy
 
@@ -29,9 +30,8 @@ def checkpoint_codec(data, cfg):
             if key in trained and trained[key] != cfg.get(key):
                 raise ValueError(f"同一控制模式的 {key} 与训练时不一致")
     if (trained["robot_type"] != cfg["robot_type"] or trained["state_names"] != cfg["state_names"]
-            or list(trained["cameras"].items()) != list(cfg["cameras"].items())
-            or trained["control_hz"] != cfg["control_hz"]):
-        raise ValueError("模型和运行环境的本体、状态、相机或频率不一致")
+            or list(trained["cameras"].items()) != list(cfg["cameras"].items())):
+        raise ValueError("模型和运行环境的本体、状态或相机不一致")
     if not np.allclose(base_matrix(trained["robot_spec"]), base_matrix(cfg["robot_spec"]), atol=1e-6, rtol=0):
         raise ValueError("权重与运行环境基座位姿不一致")
     return ActionCodec(cfg["robot_spec"], fmt)
@@ -70,8 +70,15 @@ def load_policy(checkpoint, cfg):
             raise ValueError("末端目标权重需要 pd_ee_delta_pose 控制器")
     if cfg["alignment"] != d.alignment:
         raise ValueError(f"请按训练配置指定 --alignment {d.alignment}")
-    if (f["chunk_size"], tuple(f["image_size"]), fps) != (cfg["horizon"], (cfg["size"],)*2, cfg["control_hz"]):
-        raise ValueError("权重与任务的动作长度、图像尺寸或控制频率不匹配")
+    if tuple(f["image_size"]) != (cfg["size"],)*2:
+        raise ValueError("权重与任务的图像尺寸不匹配")
+    if fps != simulation.get("control_hz"):
+        raise ValueError("训练数据帧率与采集时的控制频率不符")
+    if not codec and fps != cfg["control_hz"]:
+        raise ValueError("原生动作与旧版混合动作要求训练和执行的控制频率一致")
+    # 版本化标签先按训练帧率解码为目标，再由执行时的控制器逐步跟踪。
+    spec = ActionSpec(f["chunk_size"], fps, f["action_dim"])
+    spec.check(cfg, codec.dim if codec else len(cfg["action_names"]))
     state_dim = cfg["qdim"] if qpos_only else len(cfg["state_names"])
     expected_dim = (2 if features.view else state_dim) + 2 * len(features.periods)
     if qpos_only and (mode != "native" or features.view):
@@ -120,6 +127,9 @@ def load_policy(checkpoint, cfg):
         predict.codec = codec
     elif mode != "native":
         predict.to_control = legacy.tcp_control
+    predict.action_spec = spec
+    cfg.update(horizon=spec.horizon, action_hz=spec.action_hz, action_spec=spec.metadata(cfg["control_hz"]))
+    cfg["timing_sources"] = dict(cfg.get("timing_sources", {}), horizon="checkpoint", action_hz="checkpoint")
     predict.supports_warmup = True
     predict.reset = features.reset
     return predict

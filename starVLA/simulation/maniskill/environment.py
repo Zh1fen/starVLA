@@ -216,9 +216,21 @@ def configure(env, cfg):
     """从环境推断数据格式。只写入可序列化字段，不把仿真实例传到渲染进程。"""
     import gymnasium as gym
     space = gym.spaces.flatten_space(env.single_action_space)
-    if cfg.pop("native_rates", ()):
-        cfg.update(physics_hz=env.sim_freq, control_hz=env.control_freq)
-        cfg["camera_hz"] = min(cfg["camera_hz"], cfg["control_hz"])
+    native = cfg.pop("native_rates", ())
+    if native:
+        sources = cfg.setdefault("timing_sources", {})
+        for key, actual in (("physics_hz", env.sim_freq), ("control_hz", env.control_freq)):
+            if key in native:
+                cfg[key] = actual
+                sources[key] = "environment"
+        if cfg["camera_hz"] > cfg["control_hz"] and sources.get("camera_hz") not in ("yaml", "cli"):
+            cfg["camera_hz"] = cfg["control_hz"]
+            sources["camera_hz"] = "environment"
+    if cfg["physics_hz"] != env.sim_freq or cfg["control_hz"] != env.control_freq:
+        raise ValueError("实际仿真频率或控制频率与配置不符")
+    if "refresh" in cfg or "inference_hz" in cfg:
+        from ..scheduling import validate_rates
+        validate_rates(cfg)
     names, qnames, tcp = [], [], []
     arms = agents(env)
     for i, a in enumerate(arms):

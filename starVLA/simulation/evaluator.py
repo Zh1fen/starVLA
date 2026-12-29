@@ -1,14 +1,16 @@
 """后端无关的闭环。调用方只重置一次场景，策略和渲染副本按回合重置。"""
 from contextlib import closing
-from time import perf_counter
+from time import perf_counter, process_time, thread_time
 
 import numpy as np
 
 from .environment import SimulationEnv
-from .runtime import Actions, Clock, arm_applied, inference_stats
+from .runtime import Actions, Clock
+from .timing import arm_applied, inference_stats, request_stats, realtime_stats, percentiles_ms
+from .scheduling import Scheduler
 
 
-def run_episode(env: SimulationEnv, camera, cfg, policy, seed, warmup=False):
+def run_episode(env: SimulationEnv, camera, cfg, policy, seed, warmup=False, *, scheduler_factory=Scheduler):
     """执行已初始化的回合。外层负责关闭跨回合复用的相机和主环境。"""
     if cfg["steps"] < 1:
         raise ValueError("回合至少执行一个控制步")
@@ -18,19 +20,17 @@ def run_episode(env: SimulationEnv, camera, cfg, policy, seed, warmup=False):
     reset = dict(seed=seed, options=cfg.get("reset_options"))
     initial = camera.reset(env, reset)
     frames, controls = [], []
-    with closing(Actions(policy, cfg, env.action_layout())) as actions:
+    with closing(Actions(policy, cfg, env.action_layout(), scheduler_factory=scheduler_factory)) as actions:
         # 只有声明了无副作用预热接口的模型才预热，避免消耗脚本的第一步。
         if warmup and getattr(policy, "supports_warmup", False):
             obs = dict(initial, step=0, state=env.observe())
-            if cfg["mode"] == "step":
-                policy(obs)
-            else:
-                actions.executor.submit(policy, obs).result()
+            actions.warmup(obs)
             camera.refresh_initial()
         elif cfg["mode"] != "step":
-            actions.executor.submit(perf_counter).result()
+            actions.warmup()
         if hasattr(policy, "reset"):
             policy.reset()
+        cpu_start, thread_start = process_time(), thread_time()
         clock = Clock(cfg, camera.capture, camera.receive)
         with env.bind(clock, actions.guard) as guard:
             for k in range(cfg["steps"]):
@@ -45,6 +45,7 @@ def run_episode(env: SimulationEnv, camera, cfg, policy, seed, warmup=False):
                 frames.append((obs, action))
                 controls.append(dict(step=k, episode_id=obs["episode_id"], frame_id=obs["frame_id"],
                                      frame_tick=obs["tick"], source=source, state_tick=obs["state_tick"],
+                                     action_index=actions.action_index,
                                      observed=t, issued=issued, applied=clock.applied, end=end,
                                      terminated=result.terminated, truncated=result.truncated))
                 if guard:
@@ -52,6 +53,7 @@ def run_episode(env: SimulationEnv, camera, cfg, policy, seed, warmup=False):
                 if result.done and cfg.get("stop_on_done", True):
                     break
         elapsed = end - clock.start
+        cpu_control, cpu_process = thread_time()-thread_start, process_time()-cpu_start
     camera.receive(True)
     success = result.success if result.success is not None else env.success()
     sim_seconds = clock.ticks / clock.hz
@@ -61,39 +63,29 @@ def run_episode(env: SimulationEnv, camera, cfg, policy, seed, warmup=False):
                  rtf=sim_seconds/elapsed, physics_overruns=clock.overruns,
                  frames=len(camera.events), dropped=camera.dropped,
                  holds=sum(row["source"] < 0 for row in controls),
-                 control_overruns=sum(row["end"]-clock.start > (row["step"]+1)/cfg["control_hz"]
-                                      for row in controls) if clock.realtime else None)
-
-    def latency(values):
-        return dict(zip(("p50", "p95", "p99", "max"), np.percentile(values, [50, 95, 99, 100]).tolist(),
-                        strict=True))
-
+                 control_overruns=None, cpu_control_s=cpu_control, cpu_process_s=cpu_process,
+                 action_spec=actions.spec.metadata(cfg["control_hz"]),
+                 scheduler=type(actions.scheduler).__qualname__, warmup=bool(warmup and getattr(
+                     policy, "supports_warmup", False)))
     if guard:
         stats["action_guard"] = dict(guard.counts)
         stats["arm_rejections"] = sum(row["arm_rejected"] for row in controls)
         stats["accepted_arm_targets"] = sum(arm_applied(row) for row in controls)
         stats["gripper_only_steps"] = sum(row["source"] >= 0 and row["arm_rejected"] for row in controls)
-    stats.update(requests=actions.requests, unaccepted=actions.requests-len(actions.events),
-                 **inference_stats(actions.events, controls))
+    stats.update(unaccepted=actions.requests-len(actions.events),
+                 **inference_stats(actions.events, controls),
+                 **request_stats(actions.submissions, actions.missed, controls, sim_seconds, end))
     if clock.realtime:
-        stats["clock_wait"] = clock.wait_mode
-        stats["image_age_ms"] = latency([(row["observed"]-obs["captured"])*1000
-                                         for row, (obs, _) in zip(controls, frames, strict=True)])
-        ages = [(row["applied"]-frames[row["source"]][0]["captured"])*1000
-                for row in controls if arm_applied(row)]
-        if ages:
-            stats["action_image_age_ms"] = latency(ages)
-        stats["physics_late_ms"] = latency(clock.lateness_ms)
-        stats["action_late_ms"] = latency([max(0., (r["applied"] - clock.start - r["step"]/cfg["control_hz"])*1000)
-                                          for r in controls])
+        stats.update(realtime_stats(clock, controls, frames, camera.events))
     if camera.events:
         stats["rgb_readback"] = camera.events[0].get("readback", "native")
         stats["camera_requests"] = len(camera.events)+camera.dropped
     if len(camera.events) > 1:
-        stats["render_ms"] = latency([(r["rendered"]-r["captured"])*1000 for r in camera.events[1:]])
-        stats["camera_ms"] = latency([(r["available"]-r["captured"])*1000 for r in camera.events[1:]])
+        stats["render_ms"] = percentiles_ms([r["rendered"]-r["captured"] for r in camera.events[1:]])
+        stats["camera_ms"] = percentiles_ms([r["available"]-r["captured"] for r in camera.events[1:]])
     trace = dict(start=clock.start, camera=camera.events, skipped_frames=camera.skipped,
-                 inference=actions.events, control=controls)
+                 physics=dict(started=clock.started, ended=clock.ended),
+                 requests=actions.submissions, missed=actions.missed, inference=actions.events, control=controls)
     return stats, trace, frames
 
 

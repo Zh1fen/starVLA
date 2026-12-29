@@ -14,6 +14,8 @@ from starVLA.simulation.maniskill import controller_for  # noqa: F401
 from starVLA.simulation.policy import load_policy  # noqa: F401
 from starVLA.simulation.maniskill.trajectory import Trajectories, merge_native, replay_official
 
+from starVLA.simulation.scheduling import validate_rates
+
 from .configs import DEFAULT_CONFIG, config_path, resolve_config
 
 
@@ -55,6 +57,10 @@ def build_parser():
     teleop.add_argument("--teleop-input", help="遥操作 JSON 动作流文件，- 表示标准输入")
     parser.add_argument("--size", type=int, help="相机方形图像边长")
     parser.add_argument("--camera-hz", type=int)
+    parser.add_argument("--control-hz", type=int, help="控制指令下发频率，物理频率必须为其整数倍")
+    parser.add_argument("--inference-hz", type=float, help="按仿真时间请求推理，不能与 refresh 共用")
+    parser.add_argument("--action-hz", type=int, help="策略输出的动作采样频率，加载模型时与训练帧率核对")
+    parser.add_argument("--horizon", type=int, help="每个动作块的样本数，加载模型时与权重核对")
     parser.add_argument("--control")
     parser.add_argument("--env-id")
     parser.add_argument("--robot", help="多机器人用逗号分隔，顺序与任务一致")
@@ -67,8 +73,8 @@ def build_parser():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--select-from", type=Path, help="只在验证场景上选择闭环成功率最高的检查点")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--clock-wait", choices=["sleep", "yield"],
-                        help="实时物理步等待方式，yield 会额外占用 CPU")
+    parser.add_argument("--clock-wait", choices=["sleep", "yield", "hybrid"],
+                        help="实时等待方式，hybrid 只在最后 0.25 ms 让出时间片，yield 会额外占用 CPU")
     parser.add_argument("--rgb-readback", choices=["auto", "native", "host"],
                         help="RGB 读回方式，auto 对支持的单环境用 Vulkan 主机读回")
     parser.add_argument("--mode", choices=["step", "realtime_sync", "realtime_async"])
@@ -83,7 +89,8 @@ def prepare(args, parser, raw):
     from .experts.official import needs_planner
     from .tasks import TASK
     option_names = ("env_id", "robot", "policy", "control", "mode", "alignment", "episodes", "seed",
-                    "steps", "delay_ms", "refresh", "video", "modules", "rgb_readback", "clock_wait",
+                    "steps", "delay_ms", "refresh", "inference_hz", "action_hz", "control_hz", "horizon",
+                    "video", "modules", "rgb_readback", "clock_wait",
                     "instruction", "per_cell", "attempts", "teleop_input", "teleop_port", "size", "camera_hz")
     overrides = {k: vars(args)[k] for k in option_names if vars(args)[k] is not None}
     if args.robot and "," in args.robot:
@@ -109,6 +116,8 @@ def prepare(args, parser, raw):
         parser.error("官方格式转换需要 --collect 目录")
     source = None
     if args.replay:
+        if any(k in overrides or k in raw for k in ("inference_hz", "action_hz")) or args.horizon is not None:
+            parser.error("原始轨迹按实际控制步回放，不能覆盖动作块和推理频率")
         if any(v is not None for v in (args.seed, args.steps, args.policy, args.control, args.refresh,
                                        args.delay_ms, args.teleop_input, args.teleop_port,
                                        args.per_cell, args.attempts)):
@@ -131,7 +140,10 @@ def prepare(args, parser, raw):
         overrides.pop("episodes", None)
         cfg = resolve_config(base, overrides)
     else:
-        cfg = resolve_config(raw, overrides)
+        try:
+            cfg = resolve_config(raw, overrides)
+        except ValueError as exc:
+            parser.error(str(exc))
         cfg["fixed_steps"] = args.steps is not None
     ms.load_registry(cfg.get("modules", ()))
     if args.checkpoint or args.select_from:
@@ -161,9 +173,12 @@ def prepare(args, parser, raw):
     if cfg.get("attempts") is not None and not solver:
         parser.error("--attempts 只用于整回合专家")
     if solver:
+        if "inference_hz" in cfg or "action_hz" in cfg or args.horizon is not None:
+            parser.error("整回合专家自行推进环境，不使用模型时序参数")
         if args.mode not in (None, "step") or args.delay_ms:
             parser.error("整回合专家直接推进环境，请使用 step 模式且不注入延迟")
         cfg.update(mode="step", refresh=1, delay_ms=0)
+        cfg["timing_sources"]["refresh"] = "solver"
         if needs_planner(cfg):
             if args.control is None and "control" not in raw:
                 cfg["control"] = "pd_joint_pos"
@@ -171,11 +186,17 @@ def prepare(args, parser, raw):
                 cfg.setdefault("env_kwargs", {}).setdefault("viewer_camera_configs", {"shader_pack": "minimal"})
     if cfg["mode"] not in {"step", "realtime_sync", "realtime_async"}:
         parser.error("未知执行模式")
-    if not (0 < cfg["refresh"] <= cfg["horizon"] and cfg["episodes"] > 0 and cfg["steps"] > 0
-            and cfg["delay_ms"] >= 0 and cfg["physics_hz"] > 0 and cfg["control_hz"] > 0
-            and (cfg.get("native_rates") or cfg["physics_hz"] % cfg["control_hz"] == 0) and cfg["size"] > 0
-            and 0 < cfg["camera_hz"] <= cfg["control_hz"]):
-        parser.error("频率、分辨率、步数、延迟或动作块配置无效")
+    if not cfg.get("native_rates"):
+        try:
+            validate_rates(cfg)
+        except ValueError as exc:
+            parser.error(str(exc))
+    if any(type(cfg[k]) is not int or cfg[k] <= 0 for k in ("episodes", "steps", "size")) or (
+            type(cfg["delay_ms"]) is not int or cfg["delay_ms"] < 0):
+        parser.error("分辨率、步数、回合数或延迟无效")
+    if cfg["policy"] in ("random", "hold") and (
+            cfg.get("action_hz", cfg["control_hz"]) != cfg["control_hz"]):
+        parser.error("内置逐步脚本按控制周期生成动作，不能重解释 action_hz")
     if args.dataset_format == "maniskill" and (cfg["alignment"] != "latest" or args.camera_hz):
         parser.error("官方格式每个控制步一帧，只支持 latest。独立拍摄时钟请选择 StarVLA 格式")
     if not cfg.get("instruction") and cfg["env_id"] == ms.PICK:
