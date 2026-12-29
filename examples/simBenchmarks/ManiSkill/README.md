@@ -278,6 +278,8 @@ SOURCE=playground/Datasets/ManiSkill-v3/PickCube-v1/motionplanning/trajectory.h5
 
 - 默认 `--dataset-format starvla` 记录当前本体、曝光时本体、两种物理步和时序字段。实时策略用本次控制实际看到的画面，回合结束后独立重放动作并写 HDF5。重新导入时图像和时间由新一次回放生成，历史真实延迟请看原始 LeRobot 与运行日志。
 - `--replay-engine maniskill` 单独启用 `replay_cpu_sim`。转换控制器或使用官方数据格式会自动启用它。仅支持官方实现覆盖的单臂扁平动作及转换组合。多臂 Dict 和旧 NPZ 用默认回放。官方转换后轨迹可能变长或变短，检查新任务结果，不把两种控制指令逐数比较。
+- 显式指定与源相同的 `--target-control` 会走同控制器回放，保留 `ik_guard_version` 并核对动作、关节轨迹与末帧物体位置。官方回放先写临时目录，整批通过才生成 `replayed/`。请使用新的输出路径。
+- 在线策略的独立复录同时检查控制前状态和最后一个动作后的状态。查看 `replay_joint_max_error`、`replay_actor_max_error_m`、`replay_arm_rejections` 和 `replay_action_guard`。任务成功、两类最大偏差均低于 0.001 且未发生手臂拒绝，才保存该回合。
 - `--dataset-format maniskill` 先渲染所有原生相机，再调用 `convert_to_lerobot`，保留真实相机名。使用 `--alignment latest`、`--action-representation native` 和对应控制器加载 ACT。该路径要求单臂 qpos，不含 TCP、相机时钟和异步时延。官方转换器会累计批内图像，大数据先分批，或使用默认逐回合写入。
 - 默认回放只在回合开始时恢复初态，再逐步执行原动作。校验实际动作、关节轨迹、末帧物体位置和成功状态，关节或位置偏差超过 0.001 时停止。缺少关节参考的旧归档入库前再独立执行一次。失败轨迹可用默认 `--replay` 诊断，不能导入训练集。完整写出才发布新目录，已有目标不会被覆盖。
 - `meta/starvla.json` 记录环境接口，`meta/replay.jsonl` 逐条记录核验结果。导入数据时，`episode` 指 LeRobot 编号，`replay_episode` 指本次读取的 HDF5 编号，`source_episode` 追溯到原始清单。官方转换器按 HDF5 键排序，三个编号可能不同。
@@ -373,7 +375,9 @@ CKPT="$EXP/act/final_model/pytorch_model.pt"
 - 关节目标用弧度。末端以基座为参考，平移用米。相对原点取本次请求真正使用的状态，`latest` 用控制时状态，`aligned` 用相机曝光时状态。一整个块共用同一个原点，异步返回后不随丢弃的前缀改变。模型输出的绝对目标或解码后的目标在下发时转成控制器命令。
 - 末端相对表示默认沿基座轴，旋转为 `Rᵢ R₀ᵀ`。设 `frame: tool` 可改为 `T₀⁻¹ Tᵢ`。旋转可选 `rotation_6d`（前两列）、`quat_wxyz`、`rotvec` 或 `euler_xyz`（内禀 XYZ）。夹爪默认连续，−1 夹紧、+1 张开。`gripper: binary` 以大于零为开，丢失中间开度。
 - 使用含完整状态的 StarVLA LeRobot 导出。原生指令在 `action`，由其恢复的物理目标在 `controller.target`，实测状态和开度在 `observation.current_state`、`observation.gripper_width`。末端目标记录在 IK 和关节限速之前。跨空间转换未必唯一。仅含 qpos 的官方格式仍按原生动作训练。
-- 评测先校验本体、控制器、频率与相机。查看 `action_guard` 的限速和拒绝原因，`arm_rejections` 记录手臂拒绝次数，`accepted_arm_targets` 统计下发成功的目标数。夹爪独立控制。触发手臂拒绝的回合不进入示范。详见[验收与限制](../../../docs/lab/experiments/maniskill-simulation.md#phase-1-动作与运动学)。
+- 新数据在 `observation.state`、`observation.current_state`、`observation.camera_state` 中保存相同的关节与末端字段名。训练按本体和原生控制器校验列顺序。旧导出若两列附加状态都没有字段名，只能按已核对的布局解释。外部更改过数值顺序的文件应从原始轨迹重新导出。
+- 部署前校验本体、频率、相机和基座位姿，控制模式相同时也核对已有的控制器类名。版本化末端目标使用 IK 保护。原生动作权重继承采集时记录的 `ik_guard_version`，没有标记的旧权重沿用原控制方式。
+- `action_guard` 汇总限速和拒绝原因，`arm_rejections` 记录手臂拒绝次数。关节目标越界时保持上次手臂目标，末端逆解失败时保持实测关节，两个分支都继续下发有效的夹爪指令。触发手臂拒绝的回合不进入示范。详见[修复与验收](../../../docs/lab/experiments/maniskill-simulation.md#phase-11-复核)。
 
 离线 FK、IK 不需要创建场景。以基座系目标为例，初值和输出都只含手臂关节。求解失败时 `q` 为空，检查 `reason`。
 
@@ -427,15 +431,16 @@ CKPT=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint
 
 ## 产物与复核
 
-单次运行默认写入 `playground/Checkpoints/experiments/maniskill_*`。上面的示例用 `--output` 将采集日志、ACT 权重和回测结果分别写入同一实验下的 `collect/`、`act/` 和 `eval/`。config.json 记录运行参数，results.json 按完成的回合更新。每回合的 MP4 左边为外部视角，右边为腕部视角。对应 JSON 中 camera、inference 和 control 使用同一单调时钟，source=-1 表示该步没有可用策略动作。physics_overruns 统计物理步晚于 2 ms 预算的次数，control_overruns 统计超过 20 ms 控制截止时间的次数（按默认频率）。requests、accepted、expired 分别记录发起的请求、已接收的动作块及过期动作步数。inference_ms 统计已接收请求的耗时（含注入延迟）。image_age_ms 统计观测时图像的年龄，action_image_age_ms 统计动作执行时其来源图像的年龄，排除保持动作。首帧也计入 frames，dropped 统计渲染进程繁忙时主动跳过的快照。
+单次运行默认写入 `playground/Checkpoints/experiments/maniskill_*`。上面的示例用 `--output` 将采集日志、ACT 权重和回测结果分别写入同一实验下的 `collect/`、`act/` 和 `eval/`。config.json 记录运行参数，results.json 按完成的回合更新。每回合的 MP4 左边为外部视角，右边为腕部视角。对应 JSON 中 camera、inference 和 control 使用同一单调时钟，source=-1 表示该步没有可用策略动作。physics_overruns 统计物理步晚于 2 ms 预算的次数，control_overruns 统计超过 20 ms 控制截止时间的次数（按默认频率）。requests、accepted、expired 分别记录发起的请求、已接收的动作块及过期动作步数。inference_ms 统计已接收请求的耗时（含注入延迟）。image_age_ms 统计观测时图像的年龄，action_image_age_ms 统计手臂接受目标时其来源图像的年龄，排除等待与手臂拒绝。首帧也计入 frames，dropped 统计渲染进程繁忙时主动跳过的快照。
 
 ### 如何看时序
 
 - `control` 中的 `observed`、`issued`、`applied`、`end` 分别记录观测就绪、选出动作、该动作对应的第一个物理步即将开始、控制周期计算完成的时刻。此前版本的 `applied` 对应现在的 `issued`。新采集的 LeRobot 数据仍保留原有字段，跨版本分析时注意 `applied_s` 的含义变化。
 - `physics_late_ms` 是物理步结束超过截止时间的时长，`action_late_ms` 是动作首个物理步相对计划开始时间的延迟。准时计为零。两者分别统计 p50、p95、p99 和最大值。
 - `camera` 中的 `captured`、`rendered`、`available` 分别记录开始取快照、写完共享内存、主进程拿到图像的时刻。`render_ms` 与 `camera_ms` 均从开始取快照计时，分别到后两个时刻为止，排除首帧。用 `frame_tick` 匹配 `camera.tick` 再计算 `observed - captured`，可以得到控制步真正使用的图像年龄。
-- `inference_ms` 保留原定义。新增 `delay_elapsed_ms` 为实际注入等待，`policy_ms` 为调用策略和转换输出的时间。每个真正执行过的动作块只计算一次，`ready_to_apply_ms` 从输出校验完成算到首次执行，`infer_to_apply_ms` 从工作线程开始处理算到首次执行。后者不含提交之前的图像年龄和工作线程排队时间。
-- `applied_chunks` 是实际执行过的块数，`unused_chunks` 是已接收但没有动作执行的块数，`unaccepted` 是回合结束时尚未被控制循环接收的请求数。保持动作和整块过期的请求都不计入首次执行延迟。不同指标的样本集合可能不同，不能直接相加各自的分位数。可用 `runtime.inference_stats(trace["inference"], trace["control"])` 重算旧日志，需先确认该版本的 `applied` 时间戳语义。
+- `delay_elapsed_ms` 为实际注入等待，`policy_ms` 为调用策略和转换输出的时间。每块只取第一次被手臂接受的控制步，`ready_to_apply_ms` 从输出校验完成计时，`infer_to_apply_ms` 从工作线程开始处理计时，均截至该步的 `applied`。这两个指标不测量关节到达目标的时间。
+- `dispatched_steps` 和 `dispatched_chunks` 统计队列下发的步数和块数。启用保护时，前者等于 `accepted_arm_targets` 与 `gripper_only_steps` 之和。若只下发了夹爪命令，日志保留原 `source` 并标记 `arm_rejected`。
+- `applied_chunks` 只计手臂至少接受了一步的块，`unused_chunks` 包括整块过期或手臂全部拒绝的已接收块，`unaccepted` 为回合结束时仍未接收的请求数。可用 `runtime.inference_stats(trace["inference"], trace["control"])` 重算。旧记录缺少拒绝标记时按非负来源统计，无法追溯未记录的拒绝。
 - 对照同步与异步时，用相同的初始种子、频率、动作块长度和推理延迟，比较 `holds`、`inference[].expired`、图像年龄和任务成功率。先确认时钟超时和跳帧情况，避免把机器负载波动当作算法差异。
 
 ```bash

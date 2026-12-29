@@ -6,7 +6,7 @@ import numpy as np
 
 from .embodiment import embodiment
 from .kinematics import (
-    Kinematics, finite, inverse, pose_matrix, pose_vector, rotation_labels, rotation_matrix, transform,
+    JOINT_ATOL, Kinematics, finite, inverse, pose_matrix, pose_vector, rotation_labels, rotation_matrix, transform,
 )
 
 # 仅支持这里验证过的单臂位置控制器。第二项指明增量的参考对象。
@@ -41,6 +41,14 @@ def describe(robot, mode, hz, base):
     return spec
 
 
+def base_matrix(spec):
+    """按物理旋转比较基座。接近半圈时，舍入可能改变规范四元数的符号。"""
+    pose = finite(spec["world_from_base"], 7)
+    if pose.ndim != 1 or abs(np.linalg.norm(pose[3:])-1) > 1e-6:
+        raise ValueError("基座姿态未归一化")
+    return pose_matrix(pose)
+
+
 def validate_spec(spec, uid, mode, hz):
     """避免仅按向量长度兼容两个 7 维、含义不同的动作。"""
     if mode not in MODES or not spec or spec.get("version") != 1 or "world_from_base" not in spec:
@@ -49,8 +57,7 @@ def validate_spec(spec, uid, mode, hz):
     expected = describe(robot, mode, hz, spec["world_from_base"])
     for k, value in expected.items():
         if k == "world_from_base":
-            if not np.allclose(spec[k], value, atol=1e-6):
-                raise ValueError("基座姿态未归一化")
+            base_matrix(spec)
         elif k == "dt":
             if not np.isclose(spec.get("dt", 0), value, rtol=1e-10, atol=0):
                 raise ValueError("动作间隔与控制频率不匹配")
@@ -65,6 +72,13 @@ def _unit_ball(a):
 
 def _tcp(states, robot, base_from_world):
     return base_from_world @ pose_matrix(states[..., robot.qdim:])
+
+
+def target_names(spec):
+    """LeRobot 的 controller.target 使用物理关节名或基座系位姿。"""
+    fields = spec["robot"]["arm"] if spec["space"] == "joint" else [
+        "base_x", "base_y", "base_z", "qw", "qx", "qy", "qz"]
+    return list(fields)+["gripper"]
 
 
 def native_targets(spec, states, raw):
@@ -248,6 +262,7 @@ class CommandGuard:
             raise ValueError(f"此模型应使用 {codec.fmt.controller}")
         self.codec = codec
         self.counts = Counter()
+        self.rejections = 0
         self.events = []
         self.rejected = False
         self.last = None
@@ -256,6 +271,7 @@ class CommandGuard:
         self.counts[reason] += 1
         if reason not in self.events:
             self.events.append(reason)
+        self.rejections += int(rejected)
         self.rejected |= rejected
 
     def begin_step(self):
@@ -273,7 +289,7 @@ class CommandGuard:
             if initial.ndim != 1:
                 raise ValueError("需要单步关节状态")
             self.last = np.clip(initial, lower, upper)
-        if (q < lower-1e-6).any() or (q > upper+1e-6).any():
+        if (q < lower-JOINT_ATOL).any() or (q > upper+JOINT_ATOL).any():
             self.report("joint_limit", rejected=True)
             return None
         step = velocity*self.codec.spec["dt"]

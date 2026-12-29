@@ -473,7 +473,8 @@ def test_lerobot_target_columns_and_anchor(column):
     commands = list(r.arm) + ["grip"]
     meta = dict(robot_type=r.uid, actual_control=spec["controller"], control_hz=50, robot_spec=spec,
                 state_names=names, action_names=commands)
-    features = {"observation.state": {"names": names}, "action": {"names": commands}}
+    features = {"observation.state": {"names": names}, "action": {"names": commands},
+                "observation.current_state": {"names": None}, "observation.camera_state": {"names": None}}
     data = SimpleNamespace(meta=SimpleNamespace(info=dict(robot_type=r.uid), features=features))
     d = dict(fps=50, simulation=meta, action=dict(space="joint"))
     cfg = omega.create(dict(framework={}, datasets=dict(vla_data=d)))
@@ -495,3 +496,186 @@ def test_lerobot_target_columns_and_anchor(column):
     width[0] += .01
     with pytest.raises(ValueError, match="夹爪"):
         physical_targets(data, cfg, cols, bounds, anchors)
+
+
+@pytest.mark.parametrize("uid", ROBOTS)
+def test_float32_limits_and_half_turn_base(uid):
+    r = robot(uid)
+    angle = float(np.float32(np.pi))
+    base = [-.38, 0., 0., np.cos(angle/2), 0., 0., np.sin(angle/2)]
+    spec = describe(r, "pd_ee_delta_pose", 50, base)
+    codec = ActionCodec(spec, ActionFormat("joint"))
+    opposite = deepcopy(spec)
+    opposite["world_from_base"][3:] = [-v for v in spec["world_from_base"][3:]]
+    assert validate_spec(opposite, uid, spec["controller"], 50) == r
+    meta = dict(robot_type=uid, actual_control=spec["controller"], cameras={}, state_names=[],
+                action_names=[], robot_spec=spec)
+    ms.check_interface(meta, dict(meta, robot_spec=opposite))
+    opposite["world_from_base"][0] += .001
+    with pytest.raises(ValueError, match="基座"):
+        ms.check_interface(meta, dict(meta, robot_spec=opposite))
+    opposite["world_from_base"][-1] *= 2.
+    with pytest.raises(ValueError):
+        validate_spec(opposite, uid, spec["controller"], 50)
+
+    pytest.importorskip("sapien")
+    kin = Kinematics(r)
+    q = sample(r)[:r.dof]
+    q[0] = r.limits[0, 1]
+    tcp = kin.fk(q)
+    x = np.r_[q, r.finger_targets(.3), pose_vector(pose_matrix(base) @ tcp)][None].astype(np.float32)
+    assert x[0, 0] > q[0]  # float32 量化使合法上限略微向外偏移
+    native = native_targets(spec, x, np.zeros((1, 7)))
+    converted = codec.convert(native, x)[0, :-1]
+    assert ((r.limits[:, 0] <= converted) & (converted <= r.limits[:, 1])).all()
+    np.testing.assert_allclose(kin.fk(converted), tcp, atol=1e-5)
+    for edge, sign in [(0, -1), (1, 1)]:
+        q[0] = r.limits[0, edge] + sign*2e-6
+        assert kin.ik(tcp, q).reason == "initial_limit"
+
+
+@pytest.mark.parametrize("uid", ROBOTS)
+def test_joint_rejection_preserves_gripper_and_source(uid):
+    r = robot(uid)
+    x = sample(r)
+    spec = describe(r, "pd_joint_pos", 50, BASE)
+    q = x[:r.dof].copy()
+    bad = np.r_[q, -1.]
+    bad[0] = r.limits[0, 1]+.1
+
+    def policy(obs):
+        return np.stack([np.r_[q+.001, 1.], bad])
+
+    policy.codec = ActionCodec(spec, ActionFormat("joint", "absolute"))
+    layout = dict(neutral=np.r_[q, 1.], keep=np.ones(r.dof+1, bool),
+                  low=np.r_[r.limits[:, 0], -1.], high=np.r_[r.limits[:, 1], 1.])
+    actions = Actions(policy, dict(mode="step", horizon=2, refresh=3, delay_ms=0), layout)
+    try:
+        def apply(k):
+            actions.guard.begin_step()
+            return actions.get(dict(step=k, state=x, current_state=x, state_tick=k))
+
+        good, _ = apply(0)
+        rejected, source = apply(1)
+        assert source == 0 and actions.guard.rejected and rejected[-1] == -1.
+        np.testing.assert_array_equal(rejected[:-1], good[:-1])
+        waiting, source = apply(2)
+        assert source == -1 and not actions.guard.rejected
+        np.testing.assert_array_equal(waiting, rejected)
+    finally:
+        actions.close()
+
+
+@pytest.mark.parametrize("field", ["current_state", "camera_state", "action", "state", "controller_classes",
+                                   "missing_names", "missing_column", "target"])
+def test_training_and_deployment_reject_misordered_layout(field):
+    from examples.simBenchmarks.ManiSkill.train import physical_targets
+    from starVLA.simulation.policy import checkpoint_codec
+    from omegaconf import OmegaConf
+
+    r = robot("piper_x")
+    x = sample(r)[None]
+    x[0, :2] = [.2, .8]
+    a = np.r_[x[0, :r.dof], .5][None]
+    mode = "pd_joint_pos"
+    names = [f"joint_{i+1}" for i in range(r.qdim)] + ["tcp_x", "tcp_y", "tcp_z", "qw", "qx", "qy", "qz"]
+    commands = [f"arm_{i}" for i in range(r.dof)] + ["gripper_0"]
+    meta = dict(robot_type=r.uid, actual_control=mode, control_hz=50, robot_spec=describe(r, mode, 50, BASE),
+                state_names=names, action_names=commands, cameras={"front": "base_camera"},
+                controller_classes={"arm": "joint", "gripper": "mimic"})
+    features = {"observation."+k: dict(names=names.copy()) for k in ("state", "current_state", "camera_state")}
+    features["action"] = dict(names=commands.copy())
+    data = SimpleNamespace(meta=SimpleNamespace(info=dict(robot_type=r.uid), features=features))
+    d = dict(fps=50, simulation=meta, action=dict(space="joint", representation="relative"),
+             alignment="aligned" if field == "camera_state" else "latest")
+    cfg = OmegaConf.create(dict(framework={}, datasets=dict(vla_data=d)))
+    columns = {"action": a, "observation.current_state": x.copy(), "observation.camera_state": x.copy()}
+    anchors = columns["observation.camera_state" if field == "camera_state" else "observation.current_state"]
+    trained = cfg.datasets.vla_data
+    codec, targets = physical_targets(data, cfg, columns, [(0, 1)], anchors)
+    np.testing.assert_array_equal(codec.encode(targets, anchors[0])[0, :2], [0., 0.])
+    checkpoint_codec(trained, meta)
+    if field == "missing_names":
+        features["observation.current_state"]["names"] = None
+    elif field == "missing_column":
+        del features["observation.current_state"]
+    elif field == "target":
+        fields = list(r.arm)+["gripper"]
+        fields[:2] = fields[1::-1]
+        features["controller.target"] = {"names": fields}
+        columns["controller.target"] = a.copy()
+    elif field == "controller_classes":
+        trained.simulation.controller_classes.arm = "different"
+        with pytest.raises(ValueError, match="controller_classes"):
+            checkpoint_codec(trained, meta)
+        return
+    else:
+        key = "action" if field == "action" else "observation."+field
+        labels = features[key]["names"]
+        labels[:2] = labels[1::-1]
+        if key in columns:
+            columns[key][:, :2] = columns[key][:, 1::-1]
+        if field == "action":
+            trained.simulation.action_names = labels
+            with pytest.raises(ValueError):
+                checkpoint_codec(trained, meta)
+        elif field == "state":
+            trained.simulation.state_names = labels
+            for k in ("observation.current_state", "observation.camera_state"):
+                features[k]["names"] = labels
+    with pytest.raises(ValueError):
+        physical_targets(data, cfg, columns, [(0, 1)], anchors)
+
+
+def test_native_checkpoint_inherits_only_recorded_guard(tmp_path, monkeypatch):
+    import sys
+    import torch
+    from omegaconf import OmegaConf
+    from starVLA.simulation.policy import load_policy
+
+    class Model:
+        def __init__(self, cfg):
+            pass
+
+        def load_state_dict(self, weights, strict):
+            assert strict
+
+        def to(self, device):
+            return self
+
+        def eval(self):
+            return self
+
+    monkeypatch.setitem(sys.modules, "starVLA.model.framework.VM4A.ACT", SimpleNamespace(ACT=Model))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    r = robot("piper_x")
+    mode = "pd_ee_delta_pose"
+    state_names = [f"joint_{i+1}" for i in range(r.qdim)] + ["tcp_x", "tcp_y", "tcp_z", "qw", "qx", "qy", "qz"]
+    env = dict(robot_type=r.uid, actual_control=mode, control_hz=50, robot_spec=describe(r, mode, 50, BASE),
+               state_names=state_names, action_names=[f"arm_{i}" for i in range(6)]+["gripper_0"],
+               cameras={"front": "base_camera"}, horizon=4, size=96, alignment="latest")
+    framework = dict(chunk_size=4, state_dim=len(state_names), action_dim=7, image_size=[96, 96], image_keys=["front"])
+    ckpt = tmp_path / "model.pt"
+    torch.save({}, ckpt)
+    for version in [None, 1, 2]:
+        meta, cfg = env.copy(), env.copy()
+        if version:
+            meta["ik_guard_version"] = version
+        data = dict(simulation=meta, alignment="latest", fps=50, stats={"state": {}, "action": {}})
+        OmegaConf.save(OmegaConf.create(dict(framework=framework, datasets=dict(vla_data=data))),
+                       tmp_path / "config.yaml")
+        if version == 2:
+            with pytest.raises(ValueError, match="保护"):
+                load_policy(ckpt, cfg)
+            continue
+        policy = load_policy(ckpt, cfg)
+        assert getattr(policy, "codec", None) is None and cfg.get("ik_guard_version") == version
+        solver = SimpleNamespace(compute_ik=lambda: None)
+        arm = SimpleNamespace(kinematics=solver)
+        fake = SimpleNamespace(agent=SimpleNamespace(controller=SimpleNamespace(controllers={"arm": arm})))
+        with ms.guarded_ik(fake, cfg=cfg) as guard:
+            solver.compute_ik()
+            if version:
+                assert guard.rejected
+            else:
+                assert guard is None

@@ -7,12 +7,12 @@ import numpy as np
 from . import maniskill as ms
 from .policy import load_policy
 from .renderer import Camera
-from .runtime import Actions, Clock, ObservationHistory, inference_stats
+from .runtime import Actions, Clock, ObservationHistory, arm_applied, inference_stats
 
 
 def run_episode(env, camera, cfg, policy, seed, warmup=False):
     reset = dict(seed=seed, options=cfg["reset_options"]) if cfg.get("reset_options") else seed
-    if getattr(policy, "codec", None):
+    if getattr(policy, "codec", None) or "ik_guard_version" in cfg:
         ms.check_base(env, cfg)
     initial = camera.reset(env, reset)
     history = ObservationHistory(camera, lambda: ms.state(env), ms.state(env), cfg.get("alignment", "latest"))
@@ -74,7 +74,8 @@ def run_episode(env, camera, cfg, policy, seed, warmup=False):
     if guard:
         stats["action_guard"] = dict(guard.counts)
         stats["arm_rejections"] = sum(row["arm_rejected"] for row in controls)
-        stats["accepted_arm_targets"] = sum(row["source"] >= 0 and not row["arm_rejected"] for row in controls)
+        stats["accepted_arm_targets"] = sum(arm_applied(row) for row in controls)
+        stats["gripper_only_steps"] = sum(row["source"] >= 0 and row["arm_rejected"] for row in controls)
     stats.update(requests=actions.requests, unaccepted=actions.requests-len(actions.events),
                  **inference_stats(actions.events, controls))
     if clock.realtime:
@@ -82,7 +83,7 @@ def run_episode(env, camera, cfg, policy, seed, warmup=False):
         stats["image_age_ms"] = latency([(row["observed"]-obs["captured"])*1000
                                          for row, (obs, _) in zip(controls, frames, strict=True)])
         ages = [(row["applied"]-frames[row["source"]][0]["captured"])*1000
-                for row in controls if row["source"] >= 0]
+                for row in controls if arm_applied(row)]
         if ages:
             stats["action_image_age_ms"] = latency(ages)
         stats["physics_late_ms"] = latency(clock.lateness_ms)
@@ -107,33 +108,50 @@ def restore(env, seed, initial):
         np.testing.assert_allclose(env.get_state().cpu().numpy(), initial, atol=1e-5)
 
 
+def _actor_positions(env):
+    """只比较末帧位置，不向策略公开场景真值。"""
+    actors = env.get_state_dict().get("actors", {}) if hasattr(env, "get_state_dict") else {}
+    return {k: v.cpu().numpy().reshape(-1)[:3].copy() for k, v in actors.items()}
+
+
 def verify(env, seed, initial, frames, cfg, recording=None):
-    """独立重置后仅重放动作。逐步强制写回专家状态会掩盖轨迹问题。"""
+    """在原回合结束时调用。保存末态后重置，只重放动作，不逐步写回状态。"""
+    actions = np.stack([a for _, a in frames])
+    states = np.stack([obs["current_state"] for obs, _ in frames] + [ms.state(env)])
+    if not np.isfinite(actions).all() or not np.isfinite(states).all():
+        raise ValueError("轨迹出现非有限值")
+    actors = _actor_positions(env)
     if recording is None:
         restore(env, seed, initial)
     else:
         import gymnasium as gym
         recording.reset(seed=seed)
         np.testing.assert_allclose(env.get_state().cpu().numpy(), initial, atol=1e-5, rtol=0)
-    actions = np.stack([a for _, a in frames])
-    states = np.stack([obs["current_state"] for obs, _ in frames])
-    if not np.isfinite(actions).all() or not np.isfinite(states).all():
-        raise ValueError("轨迹出现非有限值")
-    error = 0.
     joints = cfg.get("qdim", 9)
     ms.check_base(env, cfg)
-    with ms.guarded_ik(env, cfg=cfg):
-        for x, a in zip(states, actions, strict=True):
-            error = max(error, float(np.max(np.abs(ms.state(env)[:joints]-x[:joints]))))
+    replayed = [ms.state(env)[:joints].copy()]
+    with ms.guarded_ik(env, cfg=cfg) as guard:
+        for a in actions:
+            if guard:
+                guard.begin_step()
             if recording is None:
                 info = ms.step(env, a, cfg)
             else:
                 *_, raw = recording.step(gym.spaces.unflatten(env.single_action_space, a))
                 info = {"success": bool(raw["success"].item())} if "success" in raw else {}
+            replayed.append(ms.state(env)[:joints].copy())
+    error = float(np.max(np.abs(np.stack(replayed)-states[:, :joints])))
+    final = _actor_positions(env)
+    if actors.keys() != final.keys():
+        raise ValueError("回放末帧的物体集合与原回合不一致")
+    actor_error = float(np.max([np.abs(final[k]-v) for k, v in actors.items()], initial=0.))
+    rejected = guard.rejections if guard else 0
     passed = info["success"] if info else bool(env.evaluate()["success"].item())
     dq = np.diff(states[:, :joints], axis=0) * cfg["control_hz"]
     switches = np.flatnonzero(np.diff(np.signbit(actions[:, -1])))
-    return dict(replay_success=bool(passed) and error < 1e-3,
+    return dict(replay_success=bool(passed) and not rejected and error < 1e-3 and actor_error < 1e-3,
+                replay_arm_rejections=rejected, replay_action_guard=dict(guard.counts) if guard else {},
+                replay_actor_max_error_m=actor_error,
                 replay_joint_max_error=error, max_joint_speed=float(np.abs(dq).max(initial=0)),
                 static_ratio=float(np.mean(np.linalg.norm(dq, axis=1)<.01)) if len(dq) else 0.,
                 gripper_switch_steps=(switches+1).tolist() if cfg.get("env_id", ms.PICK) == ms.PICK else None,
@@ -173,14 +191,16 @@ def select_checkpoint(root, out, cfg, make):
         (out/"config.json").write_text(json.dumps(cfg, indent=2))
         camera = Camera(make, cfg)
         for step, checkpoint in sorted(candidates.items()):
-            policy = load_policy(checkpoint, cfg)
+            settings = cfg.copy()  # 原生权重可能带有各自的 IK 保护版本。
+            policy = load_policy(checkpoint, settings)
             sub = out/f"step_{step}"
             sub.mkdir()
+            (sub/"config.json").write_text(json.dumps(settings, indent=2))
             trials = []
             for i in range(cfg["episodes"]):
                 seed = cfg["seed"]+i
                 env.reset(seed=seed)
-                stats, trace, frames = run_episode(env, camera, cfg, policy, seed, warmup=i == 0)
+                stats, trace, frames = run_episode(env, camera, settings, policy, seed, warmup=i == 0)
                 trials.append(stats)
                 stem = sub/f"episode_{i:04d}"
                 stem.with_suffix(".json").write_text(json.dumps(dict(stats=stats, **trace)))

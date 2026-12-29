@@ -74,13 +74,40 @@ def perturb_anchor(state, action, offset, state_scale, action_scale):
     return x, a
 
 
+def check_dataset_layout(data, meta, fps):
+    """新导出每个状态列都有名称。仅兼容本体和控制器布局已验证的旧无名列。"""
+    from starVLA.simulation import maniskill as ms
+    from starVLA.simulation.robot.action import target_names
+
+    ms.validate_layout(meta)
+    ms.check_guard_version(meta)
+    features = data.meta.features
+    expected = meta["state_names"]
+    if (meta["robot_type"] != data.meta.info["robot_type"] or fps != meta["control_hz"]
+            or expected != features["observation.state"].get("names")
+            or meta["action_names"] != features["action"].get("names")):
+        raise ValueError("LeRobot 中的本体、频率或字段顺序与记录不一致")
+    keys = ("observation.current_state", "observation.camera_state")
+    if any(key not in features for key in keys):
+        raise ValueError("完整状态示范需要控制时和相机曝光时两列状态")
+    legacy = all(features[key].get("names") is None for key in keys)
+    for key in keys:
+        feature = features[key]
+        shape = tuple(feature.get("shape", (len(expected),)))
+        if shape != (len(expected),) or (not legacy and feature.get("names") != expected):
+            raise ValueError(f"{key} 与本体状态顺序或维度不一致")
+    if ("controller.target" in features
+            and features["controller.target"].get("names") != target_names(meta["robot_spec"])):
+        raise ValueError("controller.target 顺序与本体或末端目标不一致")
+
+
 def physical_targets(data, cfg, columns, bounds, anchors):
     """只接受含控制时实测状态的单臂完整示范，按回合恢复目标，按请求窗口编码。"""
     from dataclasses import asdict
 
     from omegaconf import OmegaConf
 
-    from starVLA.simulation.robot.action import ActionCodec, ActionFormat, describe, native_targets, validate_spec
+    from starVLA.simulation.robot.action import ActionCodec, ActionFormat, describe, native_targets
     from starVLA.simulation.robot.embodiment import embodiment
 
     d = cfg.datasets.vla_data
@@ -91,10 +118,6 @@ def physical_targets(data, cfg, columns, bounds, anchors):
         raise ValueError("版本化动作不能混用旧版 TCP 标签、参照或原点扰动")
     meta = OmegaConf.to_container(d.simulation, resolve=True)
     uid, mode = meta["robot_type"], meta["actual_control"]
-    if (uid != data.meta.info["robot_type"] or d.fps != meta["control_hz"]
-            or meta["state_names"] != list(data.meta.features["observation.state"]["names"])
-            or meta["action_names"] != list(data.meta.features["action"]["names"])):
-        raise ValueError("LeRobot 中的本体、频率或字段顺序与记录不一致")
     spec = meta.get("robot_spec")
     if spec is None:
         # Phase 0 两份固定基座示范没有版本字段，只识别已核对过的任务及字段。
@@ -112,9 +135,10 @@ def physical_targets(data, cfg, columns, bounds, anchors):
                 "tcp_x", "tcp_y", "tcp_z", "qw", "qx", "qy", "qz"]:
             raise ValueError("旧示范字段与已验证的 Phase 0 布局不符")
         spec = describe(embodiment(uid), mode, d.fps, [base_x, 0, 0, 1, 0, 0, 0])
+        meta["robot_spec"] = spec
         d.simulation.robot_spec = spec
         d.simulation.robot_spec_source = "phase0"
-    validate_spec(spec, uid, mode, d.fps)
+    check_dataset_layout(data, meta, d.fps)
     fmt = ActionFormat(**d.action)
     d.action = asdict(fmt)
     codec = ActionCodec(spec, fmt)
@@ -184,12 +208,15 @@ class Demonstrations:
         f.image_size = [h, w]
         meta = root/"meta"/"starvla.json"
         if meta.exists():
-            d.simulation = json.loads(meta.read_text())
+            simulation = json.loads(meta.read_text())
+            d.simulation = simulation
             if d.simulation.get("observation") == "qpos":
                 if d.alignment != "latest" or action_representation(d) != "native" or d.get("initial_red_view"):
                     raise ValueError("官方格式只有同步 qpos 和原生动作，其他配方请使用 StarVLA 格式")
                 if f.state_dim != d.simulation.qdim or set(f.image_keys) != set(d.simulation.native_cameras):
                     raise ValueError("官方格式的本体维度或传感器与环境不符")
+            elif "action" not in d and "robot_spec" in d.simulation:
+                check_dataset_layout(data, simulation, d.fps)
         key = "observation.camera_state" if d.alignment == "aligned" else "observation.current_state"
         if key not in data.meta.features and d.alignment == "latest":
             key = "observation.state"  # 旧版示范

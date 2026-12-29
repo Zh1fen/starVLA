@@ -14,9 +14,8 @@ def create_dataset(path, cfg):
     names = cfg["action_names"]
     shape = (len(cfg["state_names"]),)
     features = {
-        "observation.state": dict(dtype="float32", shape=shape, names=cfg["state_names"]),
-        "observation.camera_state": dict(dtype="float32", shape=shape, names=None),
-        "observation.current_state": dict(dtype="float32", shape=shape, names=None),
+        **{"observation."+k: dict(dtype="float32", shape=shape, names=list(cfg["state_names"]))
+           for k in ("state", "camera_state", "current_state")},
         "observation.state_tick": dict(dtype="int64", shape=(1,), names=["physics_tick"]),
         "action": dict(dtype="float32", shape=(len(names),), names=names),
         **{"observation.images."+name: image.copy() for name in cfg["cameras"]},
@@ -25,10 +24,9 @@ def create_dataset(path, cfg):
                        names=["captured_s", "available_s", "observed_s", "applied_s"]),
     }
     if "robot_spec" in cfg:
-        spec = cfg["robot_spec"]
-        fields = spec["robot"]["arm"] if spec["space"] == "joint" else [
-            "base_x", "base_y", "base_z", "qw", "qx", "qy", "qz"]
-        features["controller.target"] = dict(dtype="float32", shape=(len(fields)+1,), names=fields+["gripper"])
+        from .robot.action import target_names
+        fields = target_names(cfg["robot_spec"])
+        features["controller.target"] = dict(dtype="float32", shape=(len(fields),), names=fields)
         features["observation.gripper_width"] = dict(dtype="float32", shape=(1,), names=["width_m"])
     return LeRobotDataset.create(repo_id=f"local/{path.name}", root=path, robot_type=cfg["robot_type"],
                                  fps=cfg["control_hz"], features=features, vcodec="h264",
@@ -87,16 +85,19 @@ def native_recorder(env, path, kind="scripted", description="StarVLA"):
 
 
 @contextmanager
-def output_directory(path):
-    """临时目录与最终目录位于同一文件系统，校验通过后才对外发布。"""
-    if path.exists() or path.is_symlink():
-        raise FileExistsError(path)
+def output_directory(path, *, allow_empty=False):
+    """同一文件系统内原子发布。仅官方回放兼容调用方预建的空目录。"""
+    def check_destination():
+        if path.is_symlink() or (path.exists() and not (
+                allow_empty and path.is_dir() and not any(path.iterdir()))):
+            raise FileExistsError(path)
+
+    check_destination()
     path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".maniskill-", dir=path.parent) as temp:
         work = Path(temp) / path.name
         yield work
-        if path.exists() or path.is_symlink():
-            raise FileExistsError(path)
+        check_destination()
         work.rename(path)
 
 

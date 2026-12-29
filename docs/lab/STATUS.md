@@ -12,7 +12,7 @@
 
 ## 已验证的范围
 
-- [ManiSkill 整改路线](maniskill-design.md#六阶段整改路线) 2026-12-28 已完成 [Phase 0 恢复](experiments/maniskill-simulation.md#phase-0-恢复验证)和 [Phase 1 动作与运动学](experiments/maniskill-simulation.md#phase-1-动作与运动学)。Franka Panda 与 PiPER X 的关节和末端各支持绝对及固定锚点相对表示。A100 回归 120 项通过，已知示范目标物理回放 16/16，旧 ACT 步进和实时异步各 2/2。新 ACT 只做了短测。下一步按 Phase 2 核对环境接口与独立渲染。
+- [ManiSkill 整改路线](maniskill-design.md#六阶段整改路线) 2026-12-29 已完成 [Phase 0 恢复](experiments/maniskill-simulation.md#phase-0-恢复验证)、[Phase 1 动作与运动学](experiments/maniskill-simulation.md#phase-1-动作与运动学)和 [Phase 1.1 复核](experiments/maniskill-simulation.md#phase-11-复核)。修复 8 个审查问题。A100 通过 147 项，Panda 与 PiPER X 的已知目标回放 16/16，旧 ACT 步进和实时异步各 2/2。新 ACT 仅做短测。实时异步仍有局部超时，D03 保留。下一步按 Phase 2 核对环境接口与独立渲染。
 - [ManiSkill 示范与回放](experiments/maniskill-simulation.md#原生示范整理与回放) 2026-12-27 核对。统一入口已支持官方运动规划、网页与设备遥操作、脚本和 ACT 采集、原生轨迹合并与回放、控制器转换、两种 LeRobot v3 配方。共核对 15 份数据集，桌面 Viewer 的真实拖拽尚未验证。见[使用说明](../../examples/simBenchmarks/ManiSkill/README.md#示范采集与回放)。
 - [ManiSkill Panda 与 ACT](experiments/maniskill-panda-act.md#maniskill-原生录制与无时间编码-act) 使用原生录制器取得 64 条反馈示范并验证回放。只用双 RGB 与 16 维本体状态，按动作块起点预测相对平移。20 个独立场景步进从 0/20 提高到 20/20，同一权重实时异步 20/20。尚未测试动态目标与额外延迟。另见[时间编码对照](experiments/maniskill-panda-act.md#相对动作的闭环纠偏)和[官方 PickCube 对照](experiments/maniskill-panda-act.md#官方-pickcube-对照)。
 

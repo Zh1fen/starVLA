@@ -7,6 +7,10 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 
+# float32 示范中的合法 URDF 边界可能向外舍入。离线逆解和在线驱动使用同一弧度容差。
+JOINT_ATOL = 1e-6
+
+
 def finite(x, size):
     a = np.asarray(x, dtype=np.float64)
     if a.shape[-1:] != (size,) or not np.isfinite(a).all():
@@ -137,11 +141,12 @@ class Kinematics:
             return IKResult(q, reason, elapsed, dp, dr, retry)
 
         def outside(q):
-            return (q < lower).any() or (q > upper).any()
+            return (q < lower-JOINT_ATOL).any() or (q > upper+JOINT_ATOL).any()
 
         current = q0[:self.robot.dof]
         if outside(current):
             return finish("initial_limit")
+        np.clip(current, lower, upper, out=current)  # current 是本地 q0 的切片，原始示范保持不变
         if timeout_ms == 0:
             return finish("timeout")
         goal = self.pose(t[:3, 3], pose_vector(t)[3:])
@@ -180,6 +185,7 @@ class Kinematics:
             q = res.x
         if outside(q):
             return finish("joint_limit")
+        q = np.clip(q, lower, upper)
         actual = self.fk(q)
         dp = float(np.linalg.norm(actual[:3, 3]-t[:3, 3]))
         dr = float(Rotation.from_matrix(actual[:3, :3].T @ t[:3, :3]).magnitude())

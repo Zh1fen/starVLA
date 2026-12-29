@@ -91,14 +91,21 @@ def percentiles_ms(seconds):
                     np.percentile(np.asarray(seconds)*1000, [50, 95, 99, 100]).tolist()))
 
 
+def arm_applied(row):
+    """旧日志没有拒绝标记，沿用原有的来源判定。"""
+    return row["source"] >= 0 and not row.get("arm_rejected", False)
+
+
 def inference_stats(events, controls):
-    """按动作块的首次真实执行来计时。支持原有的逐回合 JSON。"""
+    """分别统计从队列下发和手臂接受。延迟以每个块首次被手臂接受为准。"""
+    dispatched = [row for row in controls if row["source"] >= 0]
     first = {}
-    for row in controls:
-        if row["source"] >= 0:
+    for row in dispatched:
+        if arm_applied(row):
             first.setdefault(row["source"], row)
     applied = [(event, first[event["step"]]["applied"]) for event in events if event["step"] in first]
     stats = dict(accepted=len(events), expired=sum(e["expired"] for e in events),
+                 dispatched_steps=len(dispatched), dispatched_chunks=len({r["source"] for r in dispatched}),
                  applied_chunks=len(applied), unused_chunks=len(events)-len(applied))
     if events:
         stats["inference_ms"] = percentiles_ms([e["end"]-e["start"] for e in events])
@@ -199,9 +206,12 @@ class Actions:
         action, source = self.queue.pop(k, (self.hold.copy(), -1))
         if source >= 0 and (self.guard or self.to_control is not None):
             if self.guard:
-                action = self.guard.command(action, obs["current_state"])
-                if action is None:
-                    return self.hold.copy(), -1
+                command = self.guard.command(action, obs["current_state"])
+                if command is None:
+                    # 关节目标越界时，只保持上次手臂驱动目标。解码后的夹爪命令仍来自当前块。
+                    command = self.hold.copy()
+                    command[-1] = action[-1]
+                action = command
             else:
                 action = np.asarray(self.to_control(action, obs), dtype=np.float32)
             if action.shape != (self.dim,) or not np.isfinite(action).all():

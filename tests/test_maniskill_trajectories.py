@@ -379,3 +379,111 @@ def test_checkpoint_recording_overrides_yaml_expert(tmp_path):
     cfg, source, solver = run.prepare(args, parser, {"policy": "feedback"})
     assert cfg["policy"] == "act_checkpoint" and cfg["checkpoint"] == "weights.pt"
     assert solver is None and source is None
+
+
+@pytest.mark.parametrize("record", [False, True])
+@pytest.mark.parametrize("fault", ["none", "ik", "early_ik", "joint", "actor"])
+def test_verify_terminal_state_and_ik(monkeypatch, record, fault):
+    """任务成功也不能掩盖末步拒绝、手臂偏离或物体滑移。"""
+    import torch
+    from starVLA.simulation import evaluator
+    from starVLA.simulation.robot.action import describe
+    from starVLA.simulation.robot.embodiment import embodiment
+
+    robot = embodiment("panda_wristcam")
+    mode = "pd_ee_delta_pose"
+    cfg = dict(actual_control=mode, qdim=9, control_hz=50, ik_guard_version=1,
+               robot_spec=describe(robot, mode, 50, [0, 0, 0, 1, 0, 0, 0]))
+    solver = SimpleNamespace(compute_ik=lambda: None)
+
+    class Env:
+        agent = SimpleNamespace(controller=SimpleNamespace(controllers={"arm": SimpleNamespace(kinematics=solver)}))
+        single_action_space = gym.spaces.Box(-1., 1., (7,))
+
+        def reset(self, seed):
+            self.q = np.zeros(9)
+            self.steps = 0
+            self.cube = torch.zeros((1, 13))
+
+        def get_state(self):
+            return torch.tensor(self.q)
+
+        def get_state_dict(self):
+            return {"actors": {"cube": self.cube}}
+
+        def step(self, action):
+            self.steps += 1
+            if (fault == "ik" and self.steps == 2) or (fault == "early_ik" and self.steps == 1):
+                solver.compute_ik()
+            if fault == "joint" and self.steps == 2:
+                self.q[0] += .01
+            if fault == "actor" and self.steps == 2:
+                self.cube[0, 0] += .01
+            return None, None, np.array(False), np.array(False), dict(success=np.array(True))
+
+    env = Env()
+    env.reset(0)
+    monkeypatch.setattr(ms, "check_base", lambda *_: None)
+    monkeypatch.setattr(ms, "state", lambda env: env.q)
+    frames = [(dict(current_state=env.q.copy()), np.zeros(7)) for _ in range(2)]
+    result = evaluator.verify(env, 0, env.q.copy(), frames, cfg, recording=env if record else None)
+    assert result["replay_success"] is (fault == "none")
+    assert result["replay_arm_rejections"] == int(fault in ("early_ik", "ik"))
+    assert result["replay_joint_max_error"] == pytest.approx(.01 if fault == "joint" else 0.)
+    assert result["replay_actor_max_error_m"] == pytest.approx(.01 if fault == "actor" else 0.)
+
+
+@pytest.mark.parametrize("fault", ["none", "ik", "action"])
+def test_official_same_control_is_guarded_and_atomic(tmp_path, monkeypatch, fault):
+    from mani_skill.trajectory import replay_trajectory as official
+    from starVLA.simulation import recorder, trajectory
+    from starVLA.simulation.robot.action import describe
+    from starVLA.simulation.robot.embodiment import embodiment
+
+    mode = "pd_ee_delta_pose"
+    path = sample(tmp_path, np.zeros((3, 7), np.float32))
+    manifest = path.with_suffix(".json")
+    manifest.write_text(manifest.read_text().replace("pd_joint_pos", mode))
+    archive = Trajectories(path)
+    spec = describe(embodiment("panda_wristcam"), mode, 50, [0, 0, 0, 1, 0, 0, 0])
+    cfg = dict(archive.settings(), actual_control=mode, ik_guard_version=1, robot_spec=spec)
+    out = tmp_path / "replayed"
+
+    class Solver:
+        def compute_ik(self):
+            return None
+
+    def make(cfg, camera=False):
+        env = env_stub()
+        env.agent.control_mode = mode
+        env.solver = Solver()
+        env.agent.controller = SimpleNamespace(controllers={"arm": SimpleNamespace(kinematics=env.solver)})
+        env.single_action_space = gym.spaces.Box(-1., 1., (7,))
+        env.close = lambda: None
+        return env
+
+    def record(env, folder, *_):
+        folder.mkdir(exist_ok=True)
+        sample(folder, np.full((3, 7), .1 if fault == "action" else 0., np.float32))
+        return env
+
+    def play(args, env, original, _, rows, data):
+        assert args.target_control_mode is None and original is None
+        assert "compute_ik" in vars(env.solver) and len(rows) == 1
+        if fault == "ik" and rows[0]["episode_id"] == 2:
+            env.solver.compute_ik()
+        return SimpleNamespace(successful_replays=1)
+
+    monkeypatch.setattr(ms, "configure", lambda *_: None)
+    monkeypatch.setattr(recorder, "native_recorder", record)
+    monkeypatch.setattr(official, "replay_cpu_sim", play)
+    if fault == "none":
+        out.mkdir()  # 旧的 Phase 1 复录脚本会预建空目录。
+        result, target = trajectory.replay_official(archive, cfg, make, out, target_control=mode)
+        assert result.recorded["ik_guard_version"] == target["ik_guard_version"] == 1
+        with pytest.raises(FileExistsError):
+            trajectory.replay_official(archive, cfg, make, out, target_control=mode)
+    else:
+        with pytest.raises((ValueError, RuntimeError), match="拒绝|官方回放动作"):
+            trajectory.replay_official(archive, cfg, make, out, target_control=mode)
+        assert not out.exists()

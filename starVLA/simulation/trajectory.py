@@ -255,7 +255,7 @@ def merge_native(paths, out):
         if archive.env_info != first.env_info or any(row["control_mode"] != control for row in archive.rows):
             raise ValueError("合并要求同一任务、场景配置、机器人、控制器和观测格式")
         for field in ("robot_spec", "ik_guard_version"):
-            if first.recorded.get(field) != archive.recorded.get(field):
+            if (field in first.recorded) != (field in archive.recorded):
                 raise ValueError(f"合并的轨迹 {field} 不一致")
         if archive.recorded and first.recorded:
             ms.check_interface(first.recorded, archive.recorded)
@@ -300,6 +300,17 @@ def merge_native(paths, out):
 
 def replay_official(source, cfg, make, out, *, target_control=None, rgb=False):
     """调用上游 CPU 回放与控制器转换。原文件始终只读，回放结果写入新目录。"""
+    from .recorder import output_directory
+
+    # 上游会逐回合落盘，全部核验通过后才让输出目录可见。
+    if target_control and target_control == source.rows[0].get("control_mode"):
+        target_control = None
+    with output_directory(out, allow_empty=True) as work:
+        target = _replay_official(source, cfg, make, work, target_control, rgb)
+    return Trajectories(out), target
+
+
+def _replay_official(source, cfg, make, out, target_control, rgb):
     from contextlib import ExitStack
 
     import gymnasium as gym
@@ -342,8 +353,11 @@ def replay_official(source, cfg, make, out, *, target_control=None, rgb=False):
         batches = [[r] for r in source.rows] if "ik_guard_version" in cfg else [source.rows]
         successes = 0
         for batch in batches:
-            with ms.guarded_ik(original if original is not None else env, cfg=cfg):
+            with ms.guarded_ik(original if original is not None else env, cfg=cfg) as guard:
                 result = official.replay_cpu_sim(args, recorded, original, None, deepcopy(batch), data)
+            if guard and guard.rejections:
+                raise RuntimeError(f"回合 {batch[0]['episode_id']} 官方回放手臂拒绝 {guard.rejections} 次，"
+                                   f"未发布数据集，原因 {dict(guard.counts)}")
             successes += result.successful_replays
         if successes != len(source.rows):
             raise RuntimeError(f"官方重放只通过 {successes}/{len(source.rows)}，未发布数据集")
@@ -365,4 +379,4 @@ def replay_official(source, cfg, make, out, *, target_control=None, rgb=False):
     (out / "record.json").write_text(json.dumps(dict(cfg=target, source=str(source.path),
                                                      source_ids=[source.source_ids[r["episode_id"]]
                                                                  for r in source.rows]), indent=2))
-    return Trajectories(out), target
+    return target

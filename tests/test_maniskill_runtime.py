@@ -264,12 +264,13 @@ def test_replay_rejects_drift_even_if_task_successful(monkeypatch):
             return {"success": np.array(True)}
 
     env = Env()
+    env.position = 0.  # 原场景在最后一次控制后的关节参考
     monkeypatch.setattr(evaluator, "restore", lambda env, *_: setattr(env, "position", 0.))
     monkeypatch.setattr(evaluator.ms, "state", lambda env: np.full(16, env.position))
     frames = [(dict(current_state=np.zeros(16)), np.zeros(7)) for _ in range(3)]
     result = evaluator.verify(env, 0, None, frames, dict(config(), stop_on_done=False))
     assert not result["replay_success"]
-    assert result["replay_joint_max_error"] == pytest.approx(.02)
+    assert result["replay_joint_max_error"] == pytest.approx(.03)
 
 
 def test_timing_uses_first_application_and_excludes_unused_chunks():
@@ -417,3 +418,20 @@ def test_renderer_options_and_unsupported_readback(monkeypatch):
         Clock(dict(config(), clock_wait="yield"), None)
     with pytest.raises(ValueError, match="clock_wait"):
         Clock(dict(config(), clock_wait="unknown"), None)
+
+
+def test_rejected_arm_is_not_a_first_application():
+    from starVLA.simulation.runtime import inference_stats
+
+    events = [dict(step=i, start=s, end=s+.01, expired=0) for i, s in [(0, 1.), (2, 1.04)]]
+    controls = [dict(source=0, applied=1.02, arm_rejected=True),
+                dict(source=0, applied=1.04, arm_rejected=False),
+                dict(source=2, applied=1.06, arm_rejected=True)]
+    stats = inference_stats(events, controls)
+    assert stats["applied_chunks"] == stats["unused_chunks"] == 1
+    assert stats["dispatched_chunks"] == 2 and stats["dispatched_steps"] == 3
+    assert stats["infer_to_apply_ms"]["p50"] == pytest.approx(40.)
+    assert stats["ready_to_apply_ms"]["p50"] == pytest.approx(30.)
+    rejected = inference_stats(events, controls[::2])
+    assert rejected["applied_chunks"] == 0 and "infer_to_apply_ms" not in rejected
+    assert "ready_to_apply_ms" not in rejected

@@ -84,9 +84,6 @@ def run_series(cfg, make, out, run_episode, *, source=None, record=False, datase
         if source and "controller_classes" in source.recorded:
             ms.check_interface(source.recorded, cfg)
         policy = load_policy(checkpoint, cfg) if checkpoint else None
-        codec = getattr(policy, "codec", None)
-        if codec and codec.fmt.space == "eef":
-            cfg["ik_guard_version"] = 1
         (out / "config.json").write_text(json.dumps(
             dict(cfg, checkpoint=checkpoint, dataset=dataset, replay=source.path if source else None),
             default=str, indent=2))

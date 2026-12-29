@@ -552,6 +552,8 @@ def test_native_record_episode_and_rgb_replay(tmp_path):
     replay(raw, ds)
     meta = json.loads((ds/"meta/info.json").read_text())
     assert meta["total_episodes"] == 1 and meta["total_frames"] == row["steps"]
+    for key in ("observation.current_state", "observation.camera_state"):
+        assert meta["features"][key]["names"] == cfg["state_names"]
     with h5py.File(raw/"trajectory.h5") as reader:
         data = pq.read_table(next((ds/"data").rglob("*.parquet")))
         np.testing.assert_allclose(data["action"].to_pylist(), reader["traj_0/actions"][:])

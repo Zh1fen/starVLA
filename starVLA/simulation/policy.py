@@ -88,21 +88,24 @@ def controller_for(env, cfg, seed):
 def checkpoint_codec(data, cfg):
     """训练示范和执行器可以使用不同原生动作，两端必须指向同一物理本体。"""
     from omegaconf import OmegaConf
-    from .robot.action import ActionCodec, ActionFormat, validate_spec
+    from .robot.action import ActionCodec, ActionFormat, base_matrix
 
     fmt = ActionFormat(**data.action)
     if cfg["actual_control"] != fmt.controller:
         raise ValueError(f"当前模型的 {fmt.space} 动作需要 --control {fmt.controller}")
     trained = OmegaConf.to_container(data.simulation, resolve=True)
     for meta in (trained, cfg):
-        validate_spec(meta.get("robot_spec"), meta["robot_type"], meta["actual_control"], meta["control_hz"])
+        ms.validate_layout(meta)
+        ms.check_guard_version(meta)
+    if trained["actual_control"] == cfg["actual_control"]:
+        for key in ("action_names", "controller_classes"):
+            if key in trained and trained[key] != cfg.get(key):
+                raise ValueError(f"同一控制模式的 {key} 与训练时不一致")
     if (trained["robot_type"] != cfg["robot_type"] or trained["state_names"] != cfg["state_names"]
             or list(trained["cameras"].items()) != list(cfg["cameras"].items())
             or trained["control_hz"] != cfg["control_hz"]):
         raise ValueError("模型和运行环境的本体、状态、相机或频率不一致")
-    from .robot.kinematics import pose_matrix
-    if not np.allclose(pose_matrix(trained["robot_spec"]["world_from_base"]),
-                       pose_matrix(cfg["robot_spec"]["world_from_base"]), atol=1e-6):
+    if not np.allclose(base_matrix(trained["robot_spec"]), base_matrix(cfg["robot_spec"]), atol=1e-6, rtol=0):
         raise ValueError("权重与运行环境基座位姿不一致")
     return ActionCodec(cfg["robot_spec"], fmt)
 
@@ -119,6 +122,7 @@ def load_policy(checkpoint, cfg):
     periods, mode, red_view = [], "native", None
     qpos_only = False
     codec = None
+    simulation = None
     if "framework" in weights:  # 兼容初版 act.pt
         f, fps, norm = weights["framework"], weights["fps"], None
         weights = weights["model"]
@@ -129,7 +133,8 @@ def load_policy(checkpoint, cfg):
         saved = OmegaConf.load(root/"config.yaml")
         d = saved.datasets.vla_data
         f, fps, norm = saved.framework, d.fps, d.stats
-        qpos_only = d.get("simulation", {}).get("observation") == "qpos"
+        simulation = d.get("simulation")
+        qpos_only = bool(simulation and simulation.get("observation") == "qpos")
         periods = list(d.get("time_periods", []))
         mode = action_representation(d)
         red_view = d.get("initial_red_view")
@@ -157,8 +162,14 @@ def load_policy(checkpoint, cfg):
             or len(cameras) != len(f["image_keys"]) or set(cameras) != set(f["image_keys"])
             or (not qpos_only and cameras != list(f["image_keys"]))):
         raise ValueError("权重与当前动作、本体状态或相机顺序不匹配")
-    if norm and not codec and "simulation" in d:
-        ms.check_interface(d.simulation, cfg)
+    # 新末端目标启用保护。原生指令继承采集约束，兼容没有保护标记的旧权重。
+    guard_version = 1 if codec and codec.fmt.space == "eef" else None
+    if not codec and simulation:
+        runtime = cfg.copy()
+        if "ik_guard_version" in simulation:
+            guard_version = simulation.ik_guard_version
+            runtime.setdefault("ik_guard_version", guard_version)
+        ms.check_interface(simulation, runtime)
     order = [cameras.index(key) for key in f["image_keys"]]
     f["pretrained_backbone_weights"] = None
     model = ACT(OmegaConf.create({"framework": f}))
@@ -190,6 +201,8 @@ def load_policy(checkpoint, cfg):
         if norm:
             a = normalize(a, norm["action"], inverse=True)
         return relative_tcp_chunk(a, anchor, inverse=True) if anchor is not None else a
+    if guard_version is not None:
+        cfg["ik_guard_version"] = guard_version
     if codec:
         predict.codec = codec
     elif mode != "native":
