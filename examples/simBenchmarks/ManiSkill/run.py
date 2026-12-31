@@ -67,6 +67,7 @@ def build_parser():
     group = parser.add_argument_group("录制与采集")
     group.add_argument("--record", action="store_true", help="只录原生轨迹。--collect 已包含录制")
     group.add_argument("--collect", type=Path, help="导出新的 LeRobot v3 目录。在线采集同时保存原生轨迹")
+    group.add_argument("--parallel", type=int, help="步进脚本 --record 的独立录制进程数量")
     group.add_argument("--attempts", type=int, help="整回合专家最多尝试的种子数")
     group.add_argument("--per-cell", type=int, help="feedback 专家每个区域成功条数")
     group = parser.add_argument_group("合并、回放与转换")
@@ -111,7 +112,7 @@ def prepare(args, parser, raw):
     if not isinstance(raw, dict):
         parser.error("任务 YAML 顶层必须是键值表")
     protected = {"timing_sources", "config_sources", "config_overrides", "runtime_versions", "operation",
-                 "checkpoint", "select_from", "replay", "collect", "merge", "record", "native_rates"}
+                 "checkpoint", "select_from", "replay", "collect", "merge", "record", "native_rates", "parallel"}
     if args.checkpoint or args.select_from:
         protected.difference_update({"checkpoint", "select_from"})
     if protected & raw.keys():
@@ -252,6 +253,14 @@ def prepare(args, parser, raw):
         parser.error("预览策略不能采集示范，请指定专家")
     if args.collect and not cfg.get("instruction"):
         parser.error("采集需要在 YAML 设置 instruction 或指定 --instruction")
+    if args.parallel is not None:
+        if (not args.record or args.collect or args.inspect or args.replay or args.checkpoint or args.select_from
+                or cfg["mode"] != "step" or cfg["policy"] not in ("table", "pick", "push")
+                or cfg.get("scheduler") or cfg["delay_ms"] or not 1 <= args.parallel <= cfg["episodes"]):
+            parser.error("--parallel 只支持 step 模式的 pick、push 或 table 脚本 --record，"
+                         "不能注入延迟或指定调度器，数量需在 1 到回合数之间")
+        cfg["parallel"] = args.parallel
+        mark_sources(cfg, "cli", "parallel")
     cfg["operation"] = ("inspect" if args.inspect else "select" if args.select_from else
                         "convert" if args.target_control or args.dataset_format == "maniskill" else
                         "replay" if source else "collect" if args.collect else "record" if args.record else "evaluate")
@@ -334,6 +343,9 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=False)
     print("输出", out, flush=True)
     (out/"config.json").write_text(json.dumps(cfg, indent=2))
+    if cfg.get("parallel", 1) > 1:
+        from starVLA.simulation.maniskill.parallel import parallel_record
+        return parallel_record(cfg, make, out)
     if args.select_from:
         return select_checkpoint(args.select_from, out, cfg, make, scheduler_factory=scheduler)
     convert = args.dataset_format == "maniskill"

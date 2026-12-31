@@ -104,3 +104,34 @@ def test_missing_assets_are_not_downloaded(monkeypatch):
     monkeypatch.setattr(registry, "_supported", lambda item: [])
     with pytest.raises(FileNotFoundError, match="offline-item"):
         registry.create(scene.uid)
+
+
+def test_parallel_split_and_cli_boundaries(tmp_path):
+    from starVLA.simulation.maniskill.parallel import partitions
+    assert partitions(7, 5, 2) == [(7, 3), (10, 2)]
+    with pytest.raises(ValueError):
+        partitions(7, 1, 2)
+    base = ["--mode", "step", "--record", "--episodes", "5", "--parallel", "2"]
+    cfg = prepare(base, {})
+    assert cfg["parallel"] == 2 and cfg["config_sources"]["parallel"] == "cli"
+    for extra in (["--parallel", "0"], ["--parallel", "8"], ["--mode", "realtime_async"],
+                  ["--collect", str(tmp_path/"data")], ["--delay-ms", "20"],
+                  ["--checkpoint", "model.pt"], ["--policy", "feedback"]):
+        with pytest.raises(SystemExit):
+            prepare(base+extra, {})
+    assert not list(tmp_path.iterdir())
+
+
+def test_parallel_gather_keeps_failed_trials_and_checks_archive(tmp_path, monkeypatch):
+    from starVLA.simulation.maniskill import parallel
+    reports = [dict(seed=13, replay_success=False), dict(seed=14, replay_success=True, source_uid="abc")]
+    (tmp_path/"results.json").write_text(json.dumps(dict(episodes=reports)))
+    archive = SimpleNamespace(rows=[dict(episode_seed=14, episode_id=0)], origins={0: dict(source_uid="abc")})
+    monkeypatch.setattr(parallel, "Trajectories", lambda d: archive)
+    trials, count = parallel.gather([tmp_path], [(13, 2)])
+    assert count == 1 and [t["merged_episode"] for t in trials] == [None, 0]
+    with pytest.raises(ValueError, match="种子"):
+        parallel.gather([tmp_path], [(14, 2)])
+    archive.origins[0]["source_uid"] = "unrelated"
+    with pytest.raises(ValueError, match="来源"):
+        parallel.gather([tmp_path], [(13, 2)])
