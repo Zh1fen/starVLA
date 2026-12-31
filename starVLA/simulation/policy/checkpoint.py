@@ -111,7 +111,14 @@ def load_policy(checkpoint, cfg):
         raise ValueError("不再支持无独立动作说明的初版 act.pt，请重新训练")
     model = create_model(OmegaConf.create({"framework": f}))
     model.load_state_dict(weights, strict=True)
-    model.to("cuda" if torch.cuda.is_available() else "cpu").eval()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model.to(device).eval()
+    sampling = {}
+    if f.name == "DiffusionPolicy":
+        # 独立生成器只交给 DDPM。预热后的回合重置与上个回合的请求次数无关。
+        sampling["generator"] = torch.Generator(device=device).manual_seed(cfg.get("seed", 0))
+        cfg["sampling_seed"] = "episode"
+        mark_sources(cfg, "policy", "sampling_seed")
     if norm:
         norm = OmegaConf.to_container(norm, resolve=True)
 
@@ -122,7 +129,7 @@ def load_policy(checkpoint, cfg):
         if norm:
             x = normalize(x, norm["state"])
         views = [obs["image"][i] for i in order]
-        a = model.predict_action(examples=[dict(image=views, state=x)])["normalized_actions"][0]
+        a = model.predict_action(examples=[dict(image=views, state=x)], **sampling)["normalized_actions"][0]
         if norm:
             a = normalize(a, norm["action"], inverse=True)
         return legacy.relative_tcp_chunk(a, anchor, inverse=True) if anchor is not None else a
@@ -139,4 +146,6 @@ def load_policy(checkpoint, cfg):
     mark_sources(cfg, "checkpoint", "model_name", "policy", "ik_guard_version")
     predict.supports_warmup = True
     predict.reset = features.reset
+    if sampling:
+        predict.set_episode_seed = sampling["generator"].manual_seed
     return predict

@@ -705,3 +705,22 @@ def test_hybrid_wait_targets_second_half_without_advancing_physics(monkeypatch):
     assert len(sleeps) == 4
     np.testing.assert_allclose(sleeps, [.002]*4, rtol=0, atol=1e-12)
     assert len(clock.started) == len(clock.ended) == 10
+
+
+def test_episode_seed_resets_after_model_warmup():
+    from starVLA.simulation.evaluator import run_episode
+
+    cfg = _camera_config("step", steps=3)
+    events = []
+
+    def policy(obs):
+        events.append(("predict", obs["step"]))
+        return np.ones((4, 2))
+
+    policy.supports_warmup = True
+    policy.reset = lambda: events.append(("reset", None))
+    policy.set_episode_seed = lambda seed: events.append(("seed", seed))
+    with closing(_Scene()) as env, closing(Camera(_Replica, cfg)) as camera:
+        env.reset(17)
+        run_episode(env, camera, cfg, policy, 17, warmup=True)
+    assert events == [("predict", 0), ("reset", None), ("seed", 17), ("predict", 0), ("predict", 2)]

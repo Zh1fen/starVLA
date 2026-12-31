@@ -30,6 +30,8 @@ def run_episode(env: SimulationEnv, camera, cfg, policy, seed, warmup=False, *, 
             actions.warmup()
         if hasattr(policy, "reset"):
             policy.reset()
+        if hasattr(policy, "set_episode_seed"):
+            policy.set_episode_seed(seed)
         cpu_start, thread_start = process_time(), thread_time()
         clock = Clock(cfg, camera.capture, camera.receive)
         with env.bind(clock, actions.guard) as guard:

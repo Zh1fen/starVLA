@@ -480,7 +480,7 @@ class DiffusionPolicy(baseframework):
         was_training = ema_policy.training
         try:
             with _model_dtype_no_autocast(ema_policy):
-                result = ema_policy.predict_action(obs_dict)
+                result = ema_policy.predict_action(obs_dict, generator=kwargs.get("generator"))
         finally:
             ema_policy.train(was_training)
         action = result["action"]
