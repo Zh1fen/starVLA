@@ -13,6 +13,13 @@ class DictOfTensorMixin(nn.Module):
         return next(iter(self.parameters())).device
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        # 初次加载需要从权重构建嵌套结构。已有结构时交给 PyTorch 原位复制，
+        # 否则 CPU 断点会把已在 GPU 的归一化参数换回 CPU，部分加载还会丢字段。
+        if len(self.params_dict):
+            return super()._load_from_state_dict(
+                state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+            )
+
         def dfs_add(dest, keys, value: torch.Tensor):
             if len(keys) == 1:
                 dest[keys[0]] = value

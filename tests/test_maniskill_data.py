@@ -351,6 +351,35 @@ def test_delayed_boundary_matches_exposure_state(tmp_path, alignment, source):
     verify()
 
 
+def test_diffusion_normalizer_restores_into_existing_parameters():
+    """从 CPU 权重恢复已就位的归一化层。主模型和 EMA 都会走这条路径。"""
+    import torch
+    from starVLA.model.framework.VM4A.DiffusionPolicy import LinearNormalizer, SingleFieldLinearNormalizer
+
+    saved = LinearNormalizer()
+    saved["front"] = SingleFieldLinearNormalizer.create_identity()
+    saved["action"] = SingleFieldLinearNormalizer.create_identity()
+    target = LinearNormalizer()
+    target.load_state_dict(saved.state_dict())
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    target.to(device=device, dtype=torch.float64)
+    original = dict(target.named_parameters())
+    with torch.no_grad():
+        saved.params_dict["front"]["scale"].fill_(2)
+    target.load_state_dict(saved.state_dict(), strict=True)
+    image = torch.ones((1, 3, 4, 4), device=device, dtype=torch.float64)
+    output = target.normalize({"front": image})["front"]
+    assert output.device == device and output.dtype == image.dtype
+    torch.testing.assert_close(output, 2 * image)
+    assert all(p is original[k] and not p.requires_grad for k, p in target.named_parameters())
+    with pytest.raises(RuntimeError, match="Missing key"):
+        target.load_state_dict({"params_dict.action.offset": torch.ones(1)}, strict=True)
+    # 非严格的部分加载也不应删除其余相机或动作字段。
+    target.load_state_dict({"params_dict.action.offset": torch.ones(1)}, strict=False)
+    assert target.params_dict["action"]["offset"].item() == 1
+    torch.testing.assert_close(target.normalize({"front": image})["front"], 2 * image)
+
+
 def test_validation_publication_and_resume(tmp_path, monkeypatch):
     """在发布权重和指标之间中断，旧指针仍能读，续训只认已恢复的训练进度。"""
     import torch
