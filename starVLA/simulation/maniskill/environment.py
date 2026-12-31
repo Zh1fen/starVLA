@@ -7,6 +7,7 @@ import sys
 import numpy as np
 
 from ..environment import StepResult
+from ..settings import mark_sources
 from ..robot.embodiment import check_guard_version
 from .registry import create, factory, load_registry
 
@@ -237,7 +238,7 @@ def configure(env, cfg):
     space = gym.spaces.flatten_space(env.single_action_space)
     native = cfg.pop("native_rates", ())
     if native:
-        sources = cfg.setdefault("timing_sources", {})
+        sources = cfg["timing_sources"] = dict(cfg.get("timing_sources", {}))
         for key, actual in (("physics_hz", env.sim_freq), ("control_hz", env.control_freq)):
             if key in native:
                 cfg[key] = actual
@@ -290,6 +291,11 @@ def configure(env, cfg):
         raise ValueError("本体状态维度与关节、末端配置不符")
     if not cfg.get("instruction"):
         cfg["instruction"] = cfg["env_id"]
+        mark_sources(cfg, "environment", "instruction")
+    mark_sources(cfg, "environment", "robot_type", "state_names", "action_names", "actual_control",
+                 "qdim", "controller_classes", "robot_spec", "ik_warmup_ok")
+    if cfg.get("config_sources", {}).get("cameras", "derived") == "derived":
+        mark_sources(cfg, "environment", "cameras")
 
 
 def action_layout(env, cfg):

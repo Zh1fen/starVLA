@@ -5,6 +5,8 @@ from math import isfinite
 
 import numpy as np
 
+from .settings import mark_sources
+
 
 def positive_int(name, value):
     if type(value) is not int or value < 1:
@@ -74,6 +76,7 @@ class ActionSpec:
         else:
             sources.setdefault("action_hz", "control_hz")
         cfg["timing_sources"] = sources
+        mark_sources(cfg, source or "policy", "action_spec")
 
     def check(self, cfg, dim):
         if self.dim != dim:

@@ -9,6 +9,7 @@ import numpy as np
 
 from .. import maniskill as ms
 from ..data.provenance import lineage, load_origins, write_origins
+from ..settings import mark_sources
 
 
 def _seed(episode):
@@ -177,7 +178,8 @@ class Trajectories:
         for key in ("modules", "policy", "render_device", "checkpoint", "dataset", "replay",
                     "teleop_port", "teleop_input", "attempts", "per_cell", "fixed_steps", "reset_options",
                     "inference_hz", "action_hz", "timing_sources", "action_spec", "scheduler",
-                    "operation", "config_sources", "model_name", "observation_source", "timing_origin"):
+                    "operation", "config_sources", "model_name", "observation_source", "timing_origin",
+                    "config_file", "config_overrides", "runtime_versions", "parallel", "select_from", "data_version"):
             cfg.pop(key, None)
         if self.native and not self.recorded:
             kwargs = dict(self.env_info.get("env_kwargs") or {})
@@ -393,6 +395,7 @@ def _replay_official(source, cfg, make, out, target_control, rgb):
     if target_control:
         target["control"] = target_control
         target.pop("ik_guard_version", None)
+        mark_sources(target, "cli", "control")
     with ExitStack() as stack:
         original = None
         if target_control:

@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 
 from ..scheduling import ActionSpec
+from ..settings import mark_sources
 from ..robot.embodiment import check_guard_version, check_interface, validate_layout
 from . import legacy
 from .models import check_policy_spec, create_model
@@ -135,6 +136,7 @@ def load_policy(checkpoint, cfg):
     cfg["policy"] = "act_checkpoint" if f.name == "ACT" else "diffusion_checkpoint"
     predict.action_spec = spec
     spec.bind(cfg, "checkpoint")
+    mark_sources(cfg, "checkpoint", "model_name", "policy", "ik_guard_version")
     predict.supports_warmup = True
     predict.reset = features.reset
     return predict

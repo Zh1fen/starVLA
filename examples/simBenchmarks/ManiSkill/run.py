@@ -9,6 +9,7 @@ from uuid import uuid4
 import yaml
 
 from starVLA.simulation import maniskill as ms
+from starVLA.simulation.settings import mark_sources, runtime_versions
 from starVLA.simulation.maniskill.collection import convert_official, record_solutions, run_series, select_checkpoint
 from starVLA.simulation.evaluator import run_episode  # noqa: F401
 from starVLA.simulation.maniskill import controller_for  # noqa: F401
@@ -38,51 +39,67 @@ def scan_assets(root):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=config_path, default=DEFAULT_CONFIG)
-    parser.add_argument("--collect", type=Path, help="新建 LeRobot 数据集的根目录")
-    parser.add_argument("--alignment", choices=["latest", "aligned"])
-    parser.add_argument("--record", action="store_true", help="仅录制原生轨迹；--collect 已包含此过程")
-    parser.add_argument("--replay", type=Path, help="原生 .h5 + .json、采集目录或历史 .npz")
-    parser.add_argument("--merge", type=Path, nargs="+", help="按给定顺序合并同一配置的原生轨迹到 --output")
-    parser.add_argument("--episode-index", type=int, default=0, help="从清单中第几条开始回放，从 0 计")
-    parser.add_argument("--replay-engine", choices=["starvla", "maniskill"], default="starvla")
-    parser.add_argument("--target-control", help="调用官方 CPU 回放工具转换控制模式")
-    parser.add_argument("--dataset-format", choices=["starvla", "maniskill"], default="starvla",
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""在仓库根目录用同一入口运行，输出目录必须是新路径。
+  --inspect --config examples/simBenchmarks/ManiSkill/configs/piper_x.yaml
+  --mode step --record --no-video --output raw
+  --replay raw --episodes 1 --collect data --output replay
+  --mode step --checkpoint MODEL --seed 6200 --episodes 10""")
+    group = parser.add_argument_group("通用任务与输出")
+    group.add_argument("--config", type=config_path, default=DEFAULT_CONFIG)
+    group.add_argument("--env-id")
+    group.add_argument("--robot", help="多机器人用逗号分隔，顺序与任务一致")
+    group.add_argument("--control")
+    group.add_argument("--module", action="append", dest="modules")
+    group.add_argument("--size", type=int, help="相机方形图像边长")
+    group.add_argument("--instruction", help="采集指令，未指定时从任务配置读取")
+    group.add_argument("--output", type=Path)
+    group.add_argument("--seed", type=int)
+    group.add_argument("--episodes", type=int)
+    group.add_argument("--steps", type=int)
+    group.add_argument("--video", action=argparse.BooleanOptionalAction)
+    group = parser.add_argument_group("注册表与环境检查")
+    group.add_argument("--list", action="store_true", help="列出当前注册表，不创建物理场景")
+    group.add_argument("--inspect", action="store_true", help="创建环境并检查观测与动作格式")
+    group.add_argument("--asset-root", type=Path, help="为注册表索引 visual、collision 文件夹下的同名 GLB")
+    group.add_argument("--export-gallery", action="store_true", help="从当前注册表刷新展厅索引")
+    group = parser.add_argument_group("录制与采集")
+    group.add_argument("--record", action="store_true", help="只录原生轨迹。--collect 已包含录制")
+    group.add_argument("--collect", type=Path, help="导出新的 LeRobot v3 目录。在线采集同时保存原生轨迹")
+    group.add_argument("--attempts", type=int, help="整回合专家最多尝试的种子数")
+    group.add_argument("--per-cell", type=int, help="feedback 专家每个区域成功条数")
+    group = parser.add_argument_group("合并、回放与转换")
+    group.add_argument("--merge", type=Path, nargs="+", help="按给定顺序合并同一配置的原生轨迹到 --output")
+    group.add_argument("--replay", type=Path, help="原生 .h5 + .json、采集目录或历史 .npz")
+    group.add_argument("--episode-index", type=int, default=0, help="从清单中第几条开始回放，从 0 计")
+    group.add_argument("--replay-engine", choices=["starvla", "maniskill"], default="starvla")
+    group.add_argument("--target-control", help="调用官方 CPU 回放工具转换控制模式")
+    group.add_argument("--dataset-format", choices=["starvla", "maniskill"], default="starvla",
                         help="LeRobot v3 扩展字段或官方 RGB + qpos 配方")
-    parser.add_argument("--instruction", help="采集指令，未指定时从任务配置读取")
-    parser.add_argument("--attempts", type=int, help="整回合专家最多尝试的种子数")
-    parser.add_argument("--per-cell", type=int, help="feedback 专家每个区域成功条数")
-    teleop = parser.add_mutually_exclusive_group()
+    group = parser.add_argument_group("模型评测与选择")
+    group.add_argument("--checkpoint", type=Path)
+    group.add_argument("--select-from", type=Path, help="只在验证场景上选择闭环成功率最高的检查点")
+    group.add_argument("--policy", help="逐步策略或整回合专家，--list 列出注册项")
+    group.add_argument("--scheduler", help="显式指定调度器类，格式为 package.module:ClassName")
+    group = parser.add_argument_group("执行时钟与相机")
+    group.add_argument("--mode", choices=["step", "realtime_sync", "realtime_async"])
+    group.add_argument("--control-hz", type=int, help="控制指令下发频率，物理频率必须为其整数倍")
+    group.add_argument("--camera-hz", type=int)
+    group.add_argument("--action-hz", type=int, help="策略输出的动作采样频率，加载模型时与训练帧率核对")
+    group.add_argument("--horizon", type=int, help="每个动作块的样本数，加载模型时与权重核对")
+    group.add_argument("--refresh", type=int, help="每隔若干控制步刷新一次，与 --inference-hz 互斥")
+    group.add_argument("--inference-hz", type=float, help="按仿真时间请求推理，不能与 refresh 共用")
+    group.add_argument("--delay-ms", type=int)
+    group.add_argument("--clock-wait", choices=["sleep", "yield", "hybrid"],
+                        help="实时等待方式，hybrid 在控制周期后半段让出时间片，yield 会额外占用 CPU")
+    group.add_argument("--rgb-readback", choices=["auto", "native", "host"],
+                        help="RGB 读回方式，auto 对支持的单环境用 Vulkan 主机读回")
+    group.add_argument("--alignment", choices=["latest", "aligned"])
+    group = parser.add_argument_group("遥操作")
+    teleop = group.add_mutually_exclusive_group()
     teleop.add_argument("--teleop-port", type=int, help="无头网页遥操作，仅监听 127.0.0.1，0 为自动选择")
     teleop.add_argument("--teleop-input", help="遥操作 JSON 动作流文件，- 表示标准输入")
-    parser.add_argument("--size", type=int, help="相机方形图像边长")
-    parser.add_argument("--camera-hz", type=int)
-    parser.add_argument("--control-hz", type=int, help="控制指令下发频率，物理频率必须为其整数倍")
-    parser.add_argument("--inference-hz", type=float, help="按仿真时间请求推理，不能与 refresh 共用")
-    parser.add_argument("--action-hz", type=int, help="策略输出的动作采样频率，加载模型时与训练帧率核对")
-    parser.add_argument("--horizon", type=int, help="每个动作块的样本数，加载模型时与权重核对")
-    parser.add_argument("--control")
-    parser.add_argument("--env-id")
-    parser.add_argument("--robot", help="多机器人用逗号分隔，顺序与任务一致")
-    parser.add_argument("--policy", help="逐步策略或整回合专家，--list 列出注册项")
-    parser.add_argument("--list", action="store_true", help="列出当前注册表，不创建物理场景")
-    parser.add_argument("--inspect", action="store_true", help="创建环境并检查观测与动作格式")
-    parser.add_argument("--asset-root", type=Path, help="为注册表索引 visual、collision 文件夹下的同名 GLB")
-    parser.add_argument("--export-gallery", action="store_true", help="从当前注册表刷新展厅索引")
-    parser.add_argument("--module", action="append", dest="modules")
-    parser.add_argument("--scheduler", help="显式指定调度器类，格式为 package.module:ClassName")
-    parser.add_argument("--checkpoint", type=Path)
-    parser.add_argument("--select-from", type=Path, help="只在验证场景上选择闭环成功率最高的检查点")
-    parser.add_argument("--output", type=Path)
-    parser.add_argument("--clock-wait", choices=["sleep", "yield", "hybrid"],
-                        help="实时等待方式，hybrid 在控制周期后半段让出时间片，yield 会额外占用 CPU")
-    parser.add_argument("--rgb-readback", choices=["auto", "native", "host"],
-                        help="RGB 读回方式，auto 对支持的单环境用 Vulkan 主机读回")
-    parser.add_argument("--mode", choices=["step", "realtime_sync", "realtime_async"])
-    for name in ["episodes", "seed", "steps", "delay_ms", "refresh"]:
-        parser.add_argument("--"+name.replace("_", "-"), dest=name, type=int)
-    parser.add_argument("--video", action=argparse.BooleanOptionalAction)
     return parser
 
 
@@ -90,6 +107,15 @@ def prepare(args, parser, raw):
     """校验运行方式并确定任务、动作和时钟。回放只允许覆盖输出及渲染相关参数。"""
     from .experts.official import needs_planner
     from .tasks import TASK
+
+    if not isinstance(raw, dict):
+        parser.error("任务 YAML 顶层必须是键值表")
+    protected = {"timing_sources", "config_sources", "config_overrides", "runtime_versions", "operation",
+                 "checkpoint", "select_from", "replay", "collect", "merge", "record", "native_rates"}
+    if args.checkpoint or args.select_from:
+        protected.difference_update({"checkpoint", "select_from"})
+    if protected & raw.keys():
+        parser.error(f"任务 YAML 不接受运行时字段或操作参数 {sorted(protected & raw.keys())}")
     option_names = ("env_id", "robot", "policy", "control", "mode", "alignment", "episodes", "seed", "scheduler",
                     "steps", "delay_ms", "refresh", "inference_hz", "action_hz", "control_hz", "horizon",
                     "video", "modules", "rgb_readback", "clock_wait",
@@ -97,6 +123,8 @@ def prepare(args, parser, raw):
     overrides = {k: vars(args)[k] for k in option_names if vars(args)[k] is not None}
     if args.robot and "," in args.robot:
         overrides["robot"] = args.robot.split(",")
+    if args.output and (args.output.exists() or args.output.is_symlink()):
+        raise FileExistsError(args.output)
     if args.collect is not None and (args.collect.exists() or args.collect.is_symlink()):
         raise FileExistsError(args.collect)
     if args.output and args.collect and args.output.resolve().is_relative_to(args.collect.resolve()):
@@ -108,6 +136,8 @@ def prepare(args, parser, raw):
     expert_options = ("per_cell", "attempts", "teleop_port", "teleop_input")
     if (args.checkpoint or args.select_from) and any(k in overrides for k in ("policy", *expert_options)):
         parser.error("权重评测或筛选不能同时指定 --policy 或专家专用参数")
+    if args.inspect and (args.output or args.target_control or args.replay_engine != "starvla"):
+        parser.error("--inspect 只显示环境配置，不能同时指定输出目录或转换")
     if args.replay and args.record:
         parser.error("回放会自动保存必要的派生轨迹，无需 --record")
     if args.episode_index < 0 or (args.attempts is not None and args.attempts < 1):
@@ -136,12 +166,15 @@ def prepare(args, parser, raw):
             value = overrides.get(key, raw.get(key))
             if value is not None and base.get(key) is not None and value != base[key]:
                 parser.error(f"回放参数 {key} 与原始轨迹冲突")
-        for key in ("size", "modules", "cameras", "instruction", "alignment", "render_device",
-                    "rgb_readback", "camera_hz", "video"):
-            if key in raw:
-                base[key] = raw[key]
+        visual = {"size", "modules", "cameras", "instruction", "alignment", "render_device",
+                  "rgb_readback", "camera_hz", "video"} & raw.keys()
+        base.update({k: raw[k] for k in visual})
         overrides.pop("episodes", None)
-        cfg = resolve_config(base, overrides)
+        cfg = resolve_config(base, overrides, replay_yaml=visual)
+        cfg["replay"] = str(source.path)
+        mark_sources(cfg, "cli", "replay")
+        if args.episodes is not None:
+            mark_sources(cfg, "cli", "episodes")
     else:
         try:
             cfg = resolve_config(raw, overrides)
@@ -151,13 +184,17 @@ def prepare(args, parser, raw):
     ms.load_registry(cfg.get("modules", ()))
     if args.checkpoint or args.select_from:
         # 权重评测不使用 YAML 中的脚本专家，候选权重由筛选器逐个记录。
+        cfg["config_overrides"]["policy"] = dict(value=cfg["policy"], source=cfg["config_sources"]["policy"])
         cfg.update(policy="act_checkpoint")
         for key in ("checkpoint", "select_from", *expert_options):
-            cfg.pop(key, None)
+            if key in cfg:
+                cfg["config_overrides"][key] = dict(value=cfg.pop(key), source=cfg["config_sources"][key])
         if args.checkpoint:
             cfg["checkpoint"] = str(args.checkpoint)
         else:
             cfg["select_from"] = str(args.select_from)
+        mark_sources(cfg, "cli", "checkpoint", "select_from")
+        mark_sources(cfg, "checkpoint", "policy")
         solver = None
     else:
         solver = ms.solver(cfg["policy"])
@@ -176,15 +213,18 @@ def prepare(args, parser, raw):
     if cfg.get("attempts") is not None and not solver:
         parser.error("--attempts 只用于整回合专家")
     if solver:
-        if any(k in cfg for k in ("inference_hz", "action_hz", "scheduler")) or args.horizon is not None:
+        if any(k in cfg for k in ("inference_hz", "action_hz", "scheduler")) or any(
+                k in overrides for k in ("horizon", "refresh")):
             parser.error("整回合专家自行推进环境，不使用模型时序参数")
         if args.mode not in (None, "step") or args.delay_ms:
             parser.error("整回合专家直接推进环境，请使用 step 模式且不注入延迟")
         cfg.update(mode="step", refresh=1, delay_ms=0)
         cfg["timing_sources"]["refresh"] = "solver"
+        mark_sources(cfg, "solver", "mode", "delay_ms")
         if needs_planner(cfg):
             if args.control is None and "control" not in raw:
                 cfg["control"] = "pd_joint_pos"
+                mark_sources(cfg, "solver", "control")
             if cfg["policy"] == "teleop":
                 cfg.setdefault("env_kwargs", {}).setdefault("viewer_camera_configs", {"shader_pack": "minimal"})
     if cfg["mode"] not in {"step", "realtime_sync", "realtime_async"}:
@@ -212,6 +252,14 @@ def prepare(args, parser, raw):
         parser.error("预览策略不能采集示范，请指定专家")
     if args.collect and not cfg.get("instruction"):
         parser.error("采集需要在 YAML 设置 instruction 或指定 --instruction")
+    cfg["operation"] = ("inspect" if args.inspect else "select" if args.select_from else
+                        "convert" if args.target_control or args.dataset_format == "maniskill" else
+                        "replay" if source else "collect" if args.collect else "record" if args.record else "evaluate")
+    cfg["config_file"] = str(args.config)
+    if args.collect:
+        cfg["dataset"] = str(args.collect)
+    mark_sources(cfg, "cli", "operation", "dataset")
+    mark_sources(cfg, "default" if args.config == DEFAULT_CONFIG else "cli", "config_file")
     return cfg, source, solver
 
 
@@ -242,6 +290,17 @@ def main(argv=None):
         print(f"已合并 {count} 条原生示范到 {args.output}")
         return
     raw = {} if args.config.resolve() == DEFAULT_CONFIG.resolve() else yaml.safe_load(args.config.read_text())
+    if not isinstance(raw, dict):
+        parser.error("任务 YAML 顶层必须是键值表")
+    if args.list or args.export_gallery:
+        only = {"config", "list", "export_gallery", "modules", "asset_root"}
+        if args.list and args.policy == "motionplanning":
+            only = {"list", "policy"}
+        if (args.list and args.export_gallery) or any(
+                value != parser.get_default(k) for k, value in vars(args).items() if k not in only):
+            parser.error("注册表、规划目录与展厅导出请单独执行，不能混用评测或采集参数")
+    elif args.asset_root is not None:
+        parser.error("--asset-root 只用于 --list 或 --export-gallery")
     if args.list and args.policy == "motionplanning":
         return run_planner()
     if args.list or args.export_gallery:
@@ -255,6 +314,7 @@ def main(argv=None):
             print(json.dumps(index, indent=2))
         return
     cfg, source, solver = prepare(args, parser, raw)
+    cfg["runtime_versions"] = dict(main=runtime_versions())
     scheduler = load_scheduler(cfg.get("scheduler"))
     if args.inspect:
         env = make(cfg)
@@ -265,6 +325,10 @@ def main(argv=None):
         finally:
             env.close()
         return
+    if args.checkpoint and not args.checkpoint.is_file():
+        raise FileNotFoundError(args.checkpoint)
+    if args.select_from and not (args.select_from/"validation.jsonl").is_file():
+        raise FileNotFoundError(args.select_from/"validation.jsonl")
     run_id = strftime("maniskill_%Y%m%d_%H%M%S_") + uuid4().hex[:6]
     out = args.output or Path("playground/Checkpoints/experiments") / run_id
     out.mkdir(parents=True, exist_ok=False)
@@ -287,11 +351,21 @@ def main(argv=None):
         if not args.collect and not args.target_control and args.replay_engine == "starvla":
             return
         source = Trajectories(out)
-        cfg = resolve_config(source.settings(), dict(modules=cfg.get("modules", []),
-                                                     render_device=cfg["render_device"], video=cfg["video"]))
+        previous = cfg
+        cfg = resolve_config(source.settings(), dict(modules=previous.get("modules", []),
+                                                     render_device=previous["render_device"], video=previous["video"]))
+        cfg.update(runtime_versions=source.recorded.get("runtime_versions", previous["runtime_versions"]),
+                   operation=previous["operation"], config_file=previous["config_file"], replay=str(source.path))
+        if args.collect:
+            cfg["dataset"] = str(args.collect)
+        for field in ("modules", "render_device", "video", "operation", "config_file", "dataset"):
+            if field in cfg:
+                cfg["config_sources"][field] = previous["config_sources"].get(field, "default")
+        mark_sources(cfg, "trajectory", "replay")
     if args.replay_engine == "maniskill" or args.target_control or convert:
         source, cfg = replay_official(source, cfg, make, out / "replayed",
                                       target_control=args.target_control, rgb=convert)
+        (out/"config.json").write_text(json.dumps(cfg, indent=2))
         if convert:
             convert_official(args.collect, cfg, source)
             print("已导出官方格式", args.collect, flush=True)

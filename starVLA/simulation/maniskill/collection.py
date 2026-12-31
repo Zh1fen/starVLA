@@ -10,6 +10,7 @@ from .. import maniskill as ms, recorder
 from ..evaluator import run_episode, video
 from ..data.provenance import action_id, dataset_meta, lineage
 from ..policy import load_policy
+from ..settings import mark_sources
 from ..renderer import Camera
 from ..scheduling import ActionSpec, Scheduler
 from .export import convert_official  # noqa: F401
@@ -25,6 +26,8 @@ def record_solutions(cfg, make, out):
         owner.callback(env.close)
         ms.configure(env, cfg)
         solver = ms.solver(cfg["policy"])(env, cfg)
+        if cfg.get("per_cell"):
+            mark_sources(cfg, "solver", "episodes")
         if hasattr(solver, "close"):
             stack.callback(solver.close)
         count = cfg["episodes"]
@@ -220,6 +223,7 @@ def select_checkpoint(root, out, cfg, make, *, scheduler_factory=Scheduler):
         for step, checkpoint in sorted(candidates.items()):
             # 每个候选单独保存权重路径和加载时恢复的 IK 保护版本。
             settings = dict(cfg, checkpoint=str(checkpoint))
+            mark_sources(settings, "selection", "checkpoint")
             policy = load_policy(checkpoint, settings)
             _checked_spec(policy, settings, scheduler_factory)
             if camera is None:

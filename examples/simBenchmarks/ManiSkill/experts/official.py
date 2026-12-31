@@ -72,7 +72,10 @@ def _worker(destination):
     from examples.simBenchmarks.ManiSkill import tasks
     from starVLA.simulation.maniskill.collection import record_solutions
     out = Path(destination)
+    from starVLA.simulation.settings import runtime_versions
     cfg = json.loads((out / "config.json").read_text())
+    import mplib  # noqa: F401
+    cfg.setdefault("runtime_versions", {})["planner"] = runtime_versions()
     record_solutions(cfg, tasks.make, out)
 
 
@@ -95,4 +98,5 @@ _worker(sys.argv[2])
                     str(Path(__file__).resolve().parents[4])],
                    env=env, check=True)
     if out is not None:
-        return json.loads((out / "record.json").read_text())["saved"]
+        record = out/"record.json"
+        return json.loads(record.read_text())["saved"] if record.exists() else 0
