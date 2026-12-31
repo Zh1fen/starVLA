@@ -295,6 +295,62 @@ def test_online_identity_and_timing(tmp_path, fault):
         verify_export(tmp_path, m, data, [(0, 3)])
 
 
+@pytest.mark.parametrize("alignment", ["latest", "aligned"])
+@pytest.mark.parametrize("source", ["trace", "export"])
+def test_delayed_boundary_matches_exposure_state(tmp_path, alignment, source):
+    """第 10 个物理步曝光，第 20 步才看到图像。跨控制周期保留曝光时的状态。"""
+    from starVLA.simulation.recorder import check_trace
+    from starVLA.simulation.data.provenance import action_id, verify_export
+
+    cfg = dict(data_version=1, observation_source="online", timing_origin="online", env_id="Test",
+               actual_control="joint", control_hz=10, physics_hz=100, alignment=alignment)
+    views = [dict(episode_id=3, frame_id=0, tick=0, captured=-.1, available=0.),
+             dict(episode_id=3, frame_id=1, tick=10, captured=.09, available=.17)]
+    now = np.arange(3)[:, None]
+    camera = np.array([[0], [0], [1]])
+    selected = now if alignment == "latest" else camera
+    ticks = np.array([0, 10, 20] if alignment == "latest" else [0, 0, 10])
+    actions = np.zeros((3, 1))
+    if source == "trace":
+        frames, trace = [], dict(camera=views, control=[])
+        for i, view in enumerate([views[0], *views]):
+            frames.append((dict(view, state=selected[i], current_state=now[i], camera_state=camera[i],
+                                state_tick=ticks[i]), actions[i]))
+            trace["control"].append(dict(episode_id=3, frame_id=view["frame_id"], frame_tick=view["tick"],
+                                         step=i, state_tick=ticks[i], observed=.01+i/10, issued=.02+i/10,
+                                         applied=.03+i/10, end=.1+i/10))
+        def verify():
+            check_trace(frames, trace, cfg)
+    else:
+        uid = action_id("Test", 4, "joint", actions)
+        manifest = tmp_path/"meta/replay.jsonl"
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps(dict(seed=4, action_uid=uid, export_uid=uid, source_uid=uid)))
+        cols = {"control_tick": np.array([0, 10, 20]), "observation.camera_tick": np.array([0, 0, 10]),
+                "observation.state_tick": ticks, "observation.frame_id": np.array([0, 0, 1]),
+                "timing": np.array([[-.1, 0., .01, .03], [-.1, 0., .11, .13], [.09, .17, .21, .23]]),
+                "action": actions, "observation.state": selected,
+                "observation.current_state": now, "observation.camera_state": camera}
+        def verify():
+            verify_export(tmp_path, cfg, cols, [(0, 3)])
+    verify()
+    camera[-1] = now[-1]
+    with pytest.raises(ValueError, match="曝光"):
+        verify()
+    # 两个控制步之间拍摄时，没有同一物理步的控制观测可用于逐元素比对。
+    camera[-1] = 5
+    if alignment == "aligned":
+        ticks[-1] = 15
+    if source == "trace":
+        views[-1].update(tick=15, captured=.14)
+        frames[-1][0].update(views[-1], state_tick=ticks[-1])
+        trace["control"][-1].update(frame_tick=15, state_tick=ticks[-1])
+    else:
+        cols["observation.camera_tick"][-1] = 15
+        cols["timing"][-1, 0] = .14
+    verify()
+
+
 def test_validation_publication_and_resume(tmp_path, monkeypatch):
     """在发布权重和指标之间中断，旧指针仍能读，续训只认已恢复的训练进度。"""
     import torch

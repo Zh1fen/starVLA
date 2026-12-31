@@ -91,6 +91,22 @@ def write_origins(folder, records):
             print(json.dumps(dict(row, origin_digest=origin_digest(row))), file=output)
 
 
+def check_camera_states(capture, current, camera, stride):
+    """按曝光步对齐，延迟交付不改变拍摄当时的本体状态。控制步之间的曝光没有同步状态可对照。"""
+    if (stride <= 0 or capture.ndim != 1 or not capture.size or not np.issubdtype(capture.dtype, np.integer)
+            or len(capture) != len(current) or capture[0] != 0 or np.any(capture[1:] < capture[:-1])
+            or np.any(capture > np.arange(len(current))*stride)):
+        raise ValueError("相机曝光步无效或晚于对应控制步")
+    same = np.diff(capture) == 0
+    if (camera.shape != current.shape or not np.isfinite(camera).all() or not np.isfinite(current).all()
+            or not np.array_equal(camera[:-1][same], camera[1:][same])):
+        raise ValueError("同帧本体状态改变或状态无效")
+    control, offset = np.divmod(capture, stride)
+    boundary = offset == 0
+    if not np.array_equal(camera[boundary], current[control[boundary]]):
+        raise ValueError("曝光时的本体状态与该物理步记录的控制状态不一致")
+
+
 def verify_export(root, meta, columns, bounds):
     """核对导出的扁平动作。多臂原生字典和展平后的摘要分开记录。"""
     if "data_version" not in meta:
@@ -120,15 +136,19 @@ def verify_export(root, meta, columns, bounds):
         if (type(hz) is not int or type(rate) is not int or rate <= 0 or hz < rate or hz % rate
                 or meta["alignment"] not in ("aligned", "latest")):
             raise ValueError("非法的控制频率或本体对齐方式")
-        control = np.arange(b-a)*(hz//rate)
+        stride = hz//rate
+        control = np.arange(b-a)*stride
         capture = columns["observation.camera_tick"][a:b].reshape(-1)
         frame = columns["observation.frame_id"][a:b].reshape(-1)
+        camera = columns["observation.camera_state"][a:b]
+        current = columns["observation.current_state"][a:b]
+        check_camera_states(capture, current, camera, stride)
         state = capture if meta["alignment"] == "aligned" else control
         timing = columns["timing"][a:b]
         same = np.diff(frame) == 0
         if (not np.array_equal(columns["control_tick"][a:b].reshape(-1), control)
                 or not np.array_equal(columns["observation.state_tick"][a:b].reshape(-1), state)
-                or len(capture) != b-a or len(frame) != b-a or capture[0] != 0 or np.any(capture > control) or np.any(np.diff(capture) < 0)
+                or len(capture) != b-a or len(frame) != b-a
                 or frame[0] < 0 or np.any(np.diff(frame) < 0)
                 or np.any(same != (np.diff(capture) == 0))
                 or timing.shape != (b-a, 4) or not np.isfinite(timing).all()
@@ -136,13 +156,8 @@ def verify_export(root, meta, columns, bounds):
                 or np.any(timing[1:, 2] < timing[:-1, 3])
                 or np.any(np.diff(timing[:, :2], axis=0)[same] != 0)):
             raise ValueError(f"回合 {i} 的相机、控制或本体时间不一致")
-        camera = columns["observation.camera_state"][a:b]
-        current = columns["observation.current_state"][a:b]
         chosen = camera if meta["alignment"] == "aligned" else current
-        if (camera.shape != current.shape or not np.isfinite(camera).all() or not np.isfinite(current).all()
-                or not np.array_equal(camera[:-1][same], camera[1:][same])
-                or not np.array_equal(camera[capture == control], current[capture == control])
-                or not np.array_equal(columns["observation.state"][a:b], chosen)):
+        if not np.array_equal(columns["observation.state"][a:b], chosen):
             raise ValueError(f"回合 {i} 的同帧本体状态或观测对齐不一致")
 
 

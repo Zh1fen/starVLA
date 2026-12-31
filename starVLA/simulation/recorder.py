@@ -37,6 +37,8 @@ def create_dataset(path, cfg):
 
 def check_trace(frames, trace, cfg):
     """逐控制步检查在线观测身份、因果顺序与状态对齐，回放仅核对本次重渲染。"""
+    from .data.provenance import check_camera_states
+
     stride, remainder = divmod(cfg["physics_hz"], cfg["control_hz"])
     if remainder or not stride or not frames or len(frames) != len(trace["control"]):
         raise ValueError("控制步与仿真时钟或动作长度不一致")
@@ -61,12 +63,14 @@ def check_trace(frames, trace, cfg):
             same = last["frame_id"] == obs["frame_id"]
             if (obs["frame_id"] < last["frame_id"] or same != (obs["tick"] == last["tick"])
                     or obs["captured"] < last["captured"] or obs["available"] < last["available"]
-                    or step["observed"] < trace["control"][i-1]["end"]
-                    or (same and not np.array_equal(obs["camera_state"], last["camera_state"]))):
-                raise ValueError(f"第 {i} 步相机回退、同帧状态改变或控制时序重叠")
+                    or step["observed"] < trace["control"][i-1]["end"]):
+                raise ValueError(f"第 {i} 步相机回退或控制时序重叠")
         times = [obs["captured"], obs["available"], step["observed"], step["issued"], step["applied"], step["end"]]
         if not np.isfinite(times).all() or np.any(np.diff(times) < 0):
             raise ValueError(f"第 {i} 步相机、观测或执行时序不合法")
+    check_camera_states(np.asarray([x["tick"] for x, _ in frames]),
+                        np.stack([x["current_state"] for x, _ in frames]),
+                        np.stack([x["camera_state"] for x, _ in frames]), stride)
     return stride
 
 
