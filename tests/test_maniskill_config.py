@@ -114,6 +114,15 @@ def test_parallel_split_and_cli_boundaries(tmp_path):
     base = ["--mode", "step", "--record", "--episodes", "5", "--parallel", "2"]
     cfg = prepare(base, {})
     assert cfg["parallel"] == 2 and cfg["config_sources"]["parallel"] == "cli"
+    assert cfg["reset_options"] == {"reconfigure": True}
+    assert cfg["config_sources"]["reset_options"] == "partition"
+    assert prepare(base + ["--parallel", "1"], {})["reset_options"] == cfg["reset_options"]
+    assert "reset_options" not in prepare(["--record", "--mode", "step"], {})
+    custom = prepare(base, {"reset_options": {"reconfigure": False}})
+    assert custom["reset_options"] == {"reconfigure": False}
+    assert custom["config_sources"]["reset_options"] == "yaml"
+    with pytest.raises(SystemExit):
+        prepare(base, {"reset_options": {"reconfigure": "0"}})
     for extra in (["--parallel", "0"], ["--parallel", "8"], ["--mode", "realtime_async"],
                   ["--collect", str(tmp_path/"data")], ["--delay-ms", "20"],
                   ["--checkpoint", "model.pt"], ["--policy", "feedback"]):
