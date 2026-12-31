@@ -13,7 +13,7 @@
 ## 已验证的范围
 
 - [ManiSkill 单步与 ACT 切换复核](experiments/maniskill-simulation.md#phase-31-单步策略执行窗口) 2026-12-30，标签 `maniskill-phase3.1`。默认异步拦截同频单步，支持低频绝对目标。修复同进程重复建场后首次加载 ACT 触发的 PyArrow 崩溃，原失败脚本已跑通，A100 卡 2 最终回归 276 项全部通过。属于 D03.1、D03.4 的补验，验收总数不变。
-- [ManiSkill Phase 4 自动验证](maniskill-design.md#六阶段整改路线) 2026-12-31 已完成数据切分、按需视频读取、模型契约、训练与恢复、原生来源、配置分区、依赖隔离、技能复用和并行采集。PiPER X ACT 训练 2,000 步，默认静态抓放 10/10，右移分布外初态 6/10。DiffusionPolicy 训练和恢复接口通过，2,000 步留出误差 0.2018，但筛选闭环 0/4，暂不作为可用基线。自动验证 33/42，D08.2 真人遥操作留待后测，7 个 Phase 5 子项未开始。详见[Phase 4 数据页](experiments/maniskill-data.md)。
+- [ManiSkill Phase 4 自动验证](maniskill-design.md#六阶段整改路线) 2026-12-31 已完成数据切分、按需视频读取、模型契约、训练与恢复、原生来源、配置分区、依赖隔离、技能复用和并行采集。PiPER X ACT 训练 2,000 步，默认静态抓放 10/10，右移分布外初态 6/10。DiffusionPolicy 训练和恢复接口通过，2,000 步留出误差 0.2018，但筛选闭环 0/4，暂不作为可用基线。自动验证 33/42，A100 卡 2 GPU 回归 330 passed、0 skipped，D08.2 真人遥操作留待后测，7 个 Phase 5 子项未开始。详见[Phase 4 数据页](experiments/maniskill-data.md)。
 - [ManiSkill 示范与回放](experiments/maniskill-simulation.md#原生示范整理与回放) 2026-12-27 核对。统一入口已支持官方运动规划、网页与设备遥操作、脚本和 ACT 采集、原生轨迹合并与回放、控制器转换、两种 LeRobot v3 配方。共核对 15 份数据集，桌面 Viewer 的真实拖拽尚未验证。见[使用说明](../../examples/simBenchmarks/ManiSkill/README.md#示范采集与回放)。
 - [ManiSkill Panda 与 ACT](experiments/maniskill-panda-act.md#maniskill-原生录制与无时间编码-act) 使用原生录制器取得 64 条反馈示范并验证回放。只用双 RGB 与 16 维本体状态，按动作块起点预测相对平移。20 个独立场景步进从 0/20 提高到 20/20，同一权重实时异步 20/20。这批 20 个种子没有额外延迟，尚未测试动态目标。另见[时间编码对照](experiments/maniskill-panda-act.md#相对动作的闭环纠偏)和[官方 PickCube 对照](experiments/maniskill-panda-act.md#官方-pickcube-对照)。
 

@@ -72,6 +72,21 @@ ACT 的闭环结果适合做当前静态抓放基线。空间覆盖有限，右�
 
 ## 当前结论和未完成项
 
-Phase 4 的自动验证已经覆盖数据、读取、配置、来源、并行、本体技能、训练、续训、官方转换和学习策略闭环。真人遥操作效率和原生桌面 Viewer 操作按安排留待后测。DiffusionPolicy 还没有成功的 PiPER X 闭环，下一步应先检查夹爪标签的可学习性、动作块内夹爪损失权重和控制器解码，再重新训练小规模对照。
+Phase 4 的自动验证已经覆盖数据、读取、配置、来源、并行、本体技能、训练、续训、官方转换和学习策略闭环。最终 A100 卡 2 GPU 回归为 330 passed、0 skipped，CPU 回归为 300 passed、30 skipped。真人遥操作效率和原生桌面 Viewer 操作按安排留待后测。DiffusionPolicy 还没有成功的 PiPER X 闭环，下一步应先检查夹爪标签的可学习性、动作块内夹爪损失权重和控制器解码，再重新训练小规模对照。
 
 Phase 5 的动态目标、延迟扫描、RTC 和标准化评测协议没有提前实现。它们不属于本页的自动验收范围。
+
+
+## 校验和与复现指针
+
+本批实验脚本在启动时把当时的 Git 提交写入 `logs/*.head`，把仿真入口、模型实现、配置和 ManiSkill 测试写入同名 `logs/*.sha256`。优先使用 `phase4_261231_1331` 归档中的这些文件核对代码版本，不要只凭实验目录名判断结果。示范和权重不进入 Git，需在服务器上保留归档路径。
+
+`bash
+cd /opt/data/caoguangzhi/zhanyifeng/a100/training/zhanyifeng/projects/starVLA
+cat playground/Checkpoints/experiments/phase4_261231_1331/logs/gpu01.head
+sha256sum -c playground/Checkpoints/experiments/phase4_261231_1331/logs/gpu01.sha256
+sha256sum playground/Checkpoints/experiments/phase4_261231_1331/piper_train01/model/best_loss.pt
+sha256sum playground/Checkpoints/experiments/phase4_261231_1331/dptrain01/model/best_loss.pt
+`
+
+`piper01/raw`、`piper_train01`、`piper_hold01`、`dptrain01` 和 `dpselect01` 是本页主要结果的归档路径。`gpu01` 是最终 GPU 回归，退出码和最后日志以 `logs/gpu01.exit`、`logs/gpu01.log` 为准。
