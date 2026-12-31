@@ -86,7 +86,8 @@ CFG=examples/simBenchmarks/ManiSkill/configs/piper_x.yaml
 | 场景、时钟与控制器 | 默认值来自 `configs/panda.yaml`。其他任务按注册表和原生控制频率设默认值。任务 YAML 覆盖默认值，显式命令行参数再覆盖 YAML。单改控制频率时换算步数，保证任务预算时长，显式步数优先。 |
 | 训练权重 | 模型决定动作块长度、动作采样频率、图像顺序、状态和解码规则，显式不一致会报错。命令行选择模型可替换配方的脚本专家，同时显式给出模型和专家参数会报错。 |
 | 轨迹 | 种子、控制器、动作、步数和物理配置随原始回合。只允许截取回合、调整视角和输出等操作。控制器转换使用 `--target-control`。 |
-| 运行时 | `config.json` 的 `config_sources` 记录生效来源，`config_overrides` 保留被命令行替换的配方值。`timing_sources` 细分模型、策略、轨迹、环境和按时长换算的字段。多候选筛选以各子目录的配置为准。 |
+| 运行时 | `config.json` 的 `config_sources` 记录生效来源，`config_overrides` 保留被命令行替换的配方值。`timing_sources` 细分模型、策略、轨迹、环境和按时长换算的字段。筛选的顶层配置由首个实际加载的权重补全模型名和时钟。每个候选目录单独记录权重文件。 |
+| 整回合专家 | 专家自行推进仿真。YAML 和命令行都不得给这类专家设置动作块、调度器、刷新或推理频率。显式指定模式时用 `step`，延迟为 0。 |
 | 依赖 | `runtime_versions` 区分主进程和独立规划进程的解释器、软件包、图形会话和 Vulkan 入口。安装了 MPLib 不代表加载过该模块。已识别的单臂本体在 `robot_spec.robot.urdf_sha256` 保存 URDF 摘要。 |
 
 ## 选择任务和本体
@@ -357,7 +358,7 @@ SOURCE=playground/Datasets/ManiSkill-v3/PickCube-v1/motionplanning/trajectory.h5
 
 `meta/starvla.json` 的 `observation_source` 区分控制时实际取得的图像 `online`、StarVLA 重放时的图像 `replay` 和官方重新渲染的 RGB `official_replay`。只有在线实时执行的原始日志能说明当时的推理延迟。后两种无法还原操作者或模型当时看到的画面时序。
 
-新数据用 `meta/replay.jsonl` 将每个 LeRobot 回合对应到种子、原始回合和动作摘要。源编号须与源路径或 `source_uid` 一起看。控制器转换保留原始标识，另记新动作摘要及轨迹误差。加载训练数据时检查时间、索引和单臂控制指令。原生录制目录若含 `.recording` 说明发布中断，不能直接作为已验证示范使用。
+新数据用 `meta/replay.jsonl` 将每个 LeRobot 回合对应到种子、原始回合和动作摘要。源编号须与源路径或 `source_uid` 一起看。新 NPZ 保留原生录制中的来源、成功回合编号和动作摘要。老 NPZ 未写来源时标为 `legacy_npz`，本地编号从 0 开始。逐步策略或整回合解法插件可在返回的控制器上声明 `source_type`，例如 `policy`。未声明时记为 `plugin`。控制器转换保留原始标识，另记新动作摘要及轨迹误差。加载训练数据时检查时间、索引和单臂控制指令。新录制的来源清单和 LeRobot 数据行用 `origin_digest` 核对派生动作与原始回合的对应关系。摘要用于发现误改，不能证明操作者身份。原生录制目录若含 `.recording` 说明发布中断，HDF5 和 NPZ 都暂不可用。
 
 ### 多次采集与归档
 
@@ -385,7 +386,7 @@ BATCH="playground/Checkpoints/experiments/$RUN_ID"
   --collect "playground/Datasets/$RUN_ID" --output "$BATCH/replay"
 ```
 
-`--parallel 1` 从运行目录直接回放。显式指定 `--parallel` 时默认每回合重建场景，消除跨回合接触状态的影响。可在 YAML 用 `reset_options: {reconfigure: false}` 保留原生重置方式，此时分区顺序可能影响细小接触误差。省略 `--parallel` 维持原行为。多进程的 `workers/` 各有独立的编号，`results.json` 记录尝试号、工作进程及合并号，失败回合没有合并号。比较吞吐要算入建场和合并时间。单环境时限另测。
+`--parallel 1` 从运行目录直接回放。显式指定 `--parallel` 时默认每回合重建场景，消除跨回合接触状态的影响。可在 YAML 用 `reset_options: {reconfigure: false}` 保留原生重置方式，此时分区顺序可能影响细小接触误差。省略 `--parallel` 维持原行为。多进程的 `workers/` 各有独立的编号，`results.json` 记录尝试号、工作进程及合并号，失败回合没有合并号。零成功分区保留全部尝试，其余分区仍可合并。整批零成功时先保留总表，再以非零状态退出且不发布 `merged/`。进程异常、清单缺失、归档不一致也会停止合并。比较吞吐要算入建场和合并时间。单环境时限另测。
 
 ### 网页与设备遥操作
 
@@ -513,7 +514,7 @@ CKPT=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint
 
 ### PiPER X 学习策略
 
-用 PiPER X 内置桌面抓放任务生成示范，选择权重后另测未见种子。环境与资产准备见 [PiPER X 桌面抓放](#piper-x-桌面抓放)。以下用 Bash，先指定仿真环境的 `PY` 和一张可见 GPU。复现实际续训过程时先在训练命令后加 `--stop-after 500`，再将该参数替换成 `--resume`。
+用 PiPER X 内置桌面抓放任务生成示范，选择权重后另测未见种子。环境与资产准备见 [PiPER X 桌面抓放](#piper-x-桌面抓放)。以下用 Bash，先指定仿真环境的 `PY` 和一张可见 GPU。复现 Phase 4.1 的断点测试时，ACT 在训练命令后加 `--stop-after 500`，8,000 步的 DiffusionPolicy 加 `--stop-after 1000`。进程正常退出后，保留同一输出目录和总步数，把 `--stop-after` 及其数值换成 `--resume`。
 
 ```bash
 M=examples.simBenchmarks.ManiSkill
@@ -540,7 +541,7 @@ CKPT=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint
   --inference-hz 5 --clock-wait hybrid --delay-ms 60 --checkpoint "$CKPT" --output "$EXP/${MODEL}_async"
 ```
 
-在同一数据集训练第二个模型，可从 `MODEL=diffusion` 开始重复训练和选择命令。这里显式使用 24 步，扩散配方独立运行时默认 16 步。刷新间隔与块长分开选择，不能默认频繁刷新一定更好。对照结果与初态距离见[学习策略验证](../../../docs/lab/experiments/maniskill-data.md#学习策略验证)。
+在同一数据集训练第二个模型，可从 `MODEL=diffusion` 开始重复训练和选择命令。这里显式使用 24 步，扩散配方独立运行时默认 16 步。刷新间隔与块长分开选择，不能默认频繁刷新一定更好。复现 8,000 步长训时，改用 `MODEL=diffusion`、`--steps 8000 --save-interval 1000 --eval-interval 1000`，并指定新目录。新版数据的闭环成绩和恢复验证见 [Phase 4.1 复核](../../../docs/lab/experiments/maniskill-data.md#phase-41-复核)，空间覆盖见[原实验](../../../docs/lab/experiments/maniskill-data.md#训练和闭环验证)。
 
 ### 可选实验与历史结果
 
@@ -553,13 +554,13 @@ CKPT=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint
 
 - 例中的回放假设第一条轨迹通过验证。数据按 50 Hz 控制步保存实际动作，20 Hz 双相机复用最近可用帧。LeRobot v3 的标准时间戳对应控制步，`timing` 是相对回合起点的拍摄、可用、观测和动作生效时刻（秒），首帧可为负。步进采集的耗时不能作为真实延迟使用。
 - 训练前对每种本体核对 `actual_control`、控制频率、相机和列布局。官方 qpos 使用原生传感器名与从 0 开始编号的关节、动作列。StarVLA 格式校验动作和三列本体状态的名称、顺序、类型及维度。仅通过本体描述校验的旧示范可同时省略两列辅助状态的名称。缺少这些信息的历史数据请从原始轨迹重新导出。已有权重的读取不需要重新导出训练数据。
-- 训练前检查 `meta/replay.jsonl`。按初态种子分组留出验证回合，同源副本不能跨集合，动作窗口不跨回合。统计量只看训练行。模型输入顺序、状态、动作、采样频率及归一化约定写入 `datasets.vla_data.policy_spec`。两种模型都读 RGB 和本体状态，指令只做来源记录。
+- 训练前检查 `meta/replay.jsonl`。带有版本信息的数据会额外核对控制步、帧号、同帧拍摄和可用时间、相机状态、控制先后与实际输入状态。图像晚到时，若曝光与某个控制步同刻，还会回查该步的本体状态。使用缺少版本号的早期数据时，加载器发出警告。需要完整校验时请重新采集或从原生归档导出。按初态种子分组留出验证回合，同源副本不能跨集合，动作窗口不跨回合。统计量只看训练行。模型输入顺序、状态、动作、采样频率及归一化约定写入 `datasets.vla_data.policy_spec`。两种模型都读 RGB 和本体状态，指令只做来源记录。
 - `--video-cache-mb` 是每个读取进程所有视角的解码图像预算，默认 512 MiB。能装下时每片顺序解码一次，否则按时间戳定位、分块解码、逐出最久未用的块。状态和动作等表格仍常驻内存，加载进程数乘以图像预算只是部分开销。随机读取频繁时可提高预算，小数据优先用 `--workers 0`。预训练 ResNet18 需要本地缓存或允许下载。
 - ACT 使用均值和标准差，动作与状态尺度下限为 0.01。DiffusionPolicy 的动作使用训练范围中点和半宽，验证使用固定噪声流，闭环按回合种子独立生成噪声。两种策略都在解码前反归一化动作。
-- 训练复用 StarVLA 的 VLATrainer、Accelerate 和训练状态管理。完整配置及切分、统计量见 `config.yaml`。训练损失、梯度、取数和模型耗时 见 `metrics.jsonl`。验证在推理模式下计算留出集归一化动作 L1。此例只支持单进程训练。最低误差权重为 `best_loss.pt`，末步权重为 `final_model/pytorch_model.pt`，加载时保留相邻的配置目录结构。缺少独立训练配置或控制器元数据的早期 `act.pt` 不再加载，请用当前配方重新训练。
+- 训练复用 StarVLA 的 VLATrainer、Accelerate 和训练状态管理。完整配置及切分、统计量见 `config.yaml`。训练损失、梯度、取数和模型耗时见 `metrics.jsonl`。验证在推理模式下计算留出集归一化动作 L1。此例只支持单进程训练。最低误差权重按步数保存为 `best_loss_step_<步数>.pt`。`validation.jsonl` 原子提交验证记录，`best_loss.json` 的 `model` 指向当前最佳文件，续训时按最近完整断点重建索引。末步权重为 `final_model/pytorch_model.pt`，加载时保留相邻的配置目录结构。缺少独立训练配置或控制器元数据的早期 `act.pt` 不再加载，请用当前配方重新训练。
 - 续训使用原始训练命令附加 `--resume`，保留原定总步数。可用 `--stop-after N` 提前保存并退出，恢复时去掉该参数。只有 `checkpoints/steps_*_state/complete.json` 已发布的断点才能恢复。不要同时写入同一实验。
 - `--checkpoint` 与 `--select-from` 会忽略 YAML 中的脚本专家及其 `per_cell`、`attempts`、`teleop_port`、`teleop_input`。命令行同时指定模型和专家参数时会报错。
-- `--select-from` 用相同验证种子比较周期权重与最低 L1 权重，成功数相同时优先验证 L1 较低者。总配置记录 `select_from`，每个 `step_*/config.json` 记录实际评测的 `checkpoint`。只在独立测试种子上报告最终成绩。测试同一权重时建议分别跑 step 与 realtime_async。关节模式训练和评测须使用对应控制器及动作长度。
+- `--select-from` 用相同验证种子比较周期权重与最低 L1 权重，成功数相同时优先验证 L1 较低者。同一步优先用带完整标记的周期权重。历史 `best_loss.pt` 没有可靠的步数绑定，筛选时跳过，仍可用 `--checkpoint` 显式加载。筛选强制逐回合重建场景。单模型评测默认也重建，只有复现旧重置条件时才在 YAML 指定 `reset_options: {reconfigure: false}`。总配置记录 `select_from`，每个 `step_*/config.json` 记录实际评测的 `checkpoint`。只在独立测试种子上报告最终成绩。测试同一权重时建议分别跑 step 与 realtime_async。关节模式训练和评测须使用对应控制器及动作长度。
 
 ## 产物与复核
 
