@@ -3,6 +3,7 @@ import base64
 import json
 import secrets
 import sys
+from time import monotonic
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BytesIO
 from pathlib import Path
@@ -84,7 +85,7 @@ class _Web(HTTPServer):
         self.seed = seed
         self.steps = 0
         self.success = False
-        self.result = None
+        self.result = self.first_view = self.first_action = None
         self.layout = ms.action_layout(rec.unwrapped, self.cfg)
         if not all(np.isfinite(self.layout[k]).all() for k in ("low", "high")):
             raise ValueError("网页控件要求有限动作边界，无界控制器请使用 --teleop-input")
@@ -103,6 +104,8 @@ class _Web(HTTPServer):
             if type(repeat) is not int or not 1 <= repeat <= 10 or self.steps + repeat > self.cfg["steps"]:
                 raise ValueError("超出单次或本回合的步数预算")
             action = _action(self.rec.unwrapped.single_action_space, msg["action"])
+            if self.first_action is None:
+                self.first_action = monotonic()
             for _ in range(repeat):
                 *_, info = self.rec.step(action)
                 self.steps += 1
@@ -113,11 +116,17 @@ class _Web(HTTPServer):
             if op == "save" and not self.success:
                 raise ValueError("任务尚未成功，不能存入训练集")
             self.result = dict(ok=op == "save", restart=op == "restart", stop=op == "quit")
+            for key in ("first_view", "first_action"):
+                stamp = getattr(self, key, None)
+                if stamp is not None:
+                    self.result[key+"_to_end_s"] = monotonic()-stamp
             self.saved += int(self.result["ok"])
             return dict(done=self.saved == self.cfg["episodes"] or op == "quit", saved=self.saved)
         elif op != "view":
             raise ValueError("未知操作")
         sensors = self.rec.unwrapped._get_obs_sensor_data()
+        if self.first_view is None:
+            self.first_view = monotonic()
         return dict(revision=self.revision, seed=self.seed, step=self.steps, limit=self.cfg["steps"],
                     saved=self.saved, total=self.cfg["episodes"], success=self.success,
                     robot=self.cfg["robot_type"], control=self.cfg["actual_control"], task=self.cfg["instruction"],
@@ -128,6 +137,7 @@ class _Web(HTTPServer):
 
 @ms.register_solver("teleop")
 class Teleoperation:
+    # 传输渠道不能证明有真人操作，统计真人完成率另需操作者实验记录。
     source_type = "teleoperation"
 
     def __init__(self, env, cfg):
@@ -135,10 +145,13 @@ class Teleoperation:
         self.limit = cfg["steps"]
         path = cfg.get("teleop_input")
         if cfg.get("teleop_port") is not None:
+            self.source_type = "teleop_web"
             self.web = _Web(cfg)
         elif path:
+            self.source_type = "action_stream"
             self.stream = sys.stdin if path == "-" else Path(path).open()
         else:
+            self.source_type = "teleop_viewer"
             self.solve = viewer_solver(cfg)
 
     def close(self):

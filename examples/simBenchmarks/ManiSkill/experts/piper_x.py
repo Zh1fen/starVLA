@@ -4,6 +4,10 @@ import numpy as np
 from ..robots.piper_x import PiperX
 # 原插件从同一个 PiPER X 模块导入资产、初始化和专家。保留加载旧插件所需的导出。
 from ..robots.piper_x import OUTPUT as OUTPUT, initialize_tabletop as initialize_tabletop
+from .skills import PickProfile, box_contact, pick_path, smooth_path
+
+PIPER = PickProfile(.115, .019, .112, .026, .113, (38, 40, 15, 42, 72, 42, 22, 40),
+                    opened=.6, closed=-.72, settle=(10, 14, 15))
 
 
 def vertical_ik(xyz):
@@ -28,26 +32,15 @@ class PickExpert:
 
     def __init__(self, env, cfg):
         if (not isinstance(env.agent, PiperX) or cfg.get("actual_control", cfg.get("control")) != "pd_joint_pos"
-                or cfg["env_id"] != "StarVLA-Tabletop-v1" or env.objective not in ("place", "lift")
-                or env.item.get("shape", "box") != "box" or list(env.item["half_size"]) != [.02]*3):
-            raise ValueError("PiPER X 专家适用于关节位置控制下的 4 cm 方块放置或抬升")
+                or cfg["env_id"] != "StarVLA-Tabletop-v1" or env.objective not in ("place", "lift")):
+            raise ValueError("PiPER X 专家适用于关节位置控制下的方块放置或抬升")
         self.horizon = cfg["horizon"]
         base = env.agent.robot.pose.sp.p
         start = env.agent.tcp.pose.sp.p
         pick = env.cube.pose.sp.p
         dest = env.goal_site.pose.sp.p
-        points = [np.r_[start, .6]]
-        for p, z, grip, steps in [
-            (pick, .115, .6, 38), (pick, .019, .6, 40), (pick, .019, .6, 10),
-            (pick, .019, -.72, 15), (pick, .019, -.72, 14), (pick, .112, -.72, 42),
-            (dest, .112, -.72, 72), (dest, .026, -.72, 42), (dest, .026, .6, 22),
-            (dest, .113, .6, 40), (dest, .113, .6, 15),
-        ]:
-            if p is dest and env.objective == "lift":
-                break
-            t = np.linspace(0., 1., max(1, round(steps*env.control_freq/50))+1)[1:, None]
-            points.extend(points[-1] + t*t*(3-2*t)*(np.r_[p[:2], z, grip]-points[-1]))
-        points = np.array(points)
+        path = pick_path(pick, dest, PIPER, objective=env.objective, half_height=box_contact(env.item))
+        points = smooth_path(np.r_[start, PIPER.opened], path, env.control_freq)
         q = vertical_ik(points[:, :3]-base)
         self.plan = np.column_stack((q, points[:, 3])).astype(np.float32)
         if (self.plan < env.single_action_space.low).any() or (self.plan > env.single_action_space.high).any():

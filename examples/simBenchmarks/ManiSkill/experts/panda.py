@@ -3,35 +3,29 @@ import numpy as np
 
 from starVLA.simulation.maniskill import PICK, register_policy, register_solver
 
+from .skills import PickProfile, box_contact, cartesian_deltas, pick_path, push_targets, retry_pick, stage_done
+
+PANDA = PickProfile(.14, .020, .16, .044, .15, (35, 36, 24, 38, 48, 34, 22, 32))
+FEEDBACK = PickProfile(.105, .020, .139, .043, .155, (35, 36, 24, 38, 48, 34, 22, 32))
+
 
 def waypoints(cube, goal):
-    return [(cube, .14, 1, 35), (cube, .020, 1, 36), (cube, .020, -1, 24),
-            (cube, .16, -1, 38), (goal, .16, -1, 48), (goal, .044, -1, 34),
-            (goal, .044, 1, 22), (goal, .15, 1, 32)]
+    """保留旧版关节规划和插件使用的四元组接口。"""
+    return [(s.position, s.position[2], s.grip, s.steps) for s in pick_path(cube, goal, PANDA)]
 
 
 class Expert:
     """按物体初始位置生成笛卡尔轨迹，每次返回一段增量动作。"""
-    def __init__(self, env, horizon):
-        path = waypoints(env.cube.pose.sp.p.copy(), env.goal_site.pose.sp.p.copy())
-        if getattr(env, "objective", None) == "lift":
-            path = path[:4]
-        # 每回合只展开一次目标位置与夹爪指令，增量仍根据最新观测计算。
-        targets = [[*goal[:2], z, g] for goal, z, g, _ in path]
-        self._targets = np.repeat(targets, [duration for *_, duration in path], axis=0)
+    def __init__(self, env, horizon, half_height=.020):
+        path = pick_path(env.cube.pose.sp.p, env.goal_site.pose.sp.p, PANDA,
+                         objective=getattr(env, "objective", "place"), half_height=half_height)
+        self._targets = np.repeat([s.target() for s in path], [s.steps for s in path], axis=0)
         self.horizon = horizon
 
     def __call__(self, obs):
         steps = obs["step"] + np.arange(self.horizon)
         plan = self._targets[np.minimum(steps, len(self._targets)-1)]
-        pos = obs["state"][-7:-4].copy()
-        actions = np.zeros((self.horizon, 7), dtype=np.float32)
-        actions[:, -1] = plan[:, 3]
-        for action, target in zip(actions, plan[:, :3], strict=True):
-            delta = np.maximum(-.055, np.minimum(.055, (target-pos)*.9))
-            pos += delta * .17
-            action[:3] = delta / .1
-        return actions
+        return cartesian_deltas(obs["state"][-7:-4], plan, gain=.9, limit=.055)
 
 
 def solve_feedback(env, seed, perturb):
@@ -49,38 +43,38 @@ def solve_feedback(env, seed, perturb):
         xyz = np.clip(.88 * delta, -speed, speed) / .1
         return np.array([*xyz, 0., 0., 0., grip], np.float32)
 
-    phases = [
-        ("approach", cube, .105, 1), ("lower", cube, .020, 1), ("close", cube, .020, -1),
-        ("lift", cube, .139, -1), ("carry", goal, .139, -1), ("land", goal, .043, -1),
-        ("open", goal, .043, 1), ("withdraw", goal, .155, 1),
-    ]
-    row = dict(seed=seed, xy=cube[:2].tolist(), speed=speed, offset=offset.tolist(), ends={})
+    phases = pick_path(cube, goal, FEEDBACK)
+    row = dict(seed=seed, xy=cube[:2].tolist(), speed=speed, offset=offset.tolist(), ends={}, retries=0)
     steps = 0
-    for name, obj, z, grip in phases:
-        target = np.array([*obj[:2], z])
+
+    def grasped():
+        return bool(robot.agent.is_grasping(robot.cube).item())
+
+    while phases:
+        stage = phases.pop(0)
+        name, target = stage.name, stage.position
         for t in range(80):
             x = ms.state(robot)
             delta = target - x[9:12]
-            gap = x[7:9].mean()
-            if name == "close":
-                if t >= 5 and gap < .022 and bool(robot.agent.is_grasping(robot.cube).item()):
-                    break
-            elif name == "open":
-                if t >= 5 and gap > .034:
-                    break
-            elif t > 0 and np.max(abs(delta)) < (.003 if name in ("land", "lower") else .008):
+            if stage_done(name, t, delta, x[7:9].mean(), grasped):
+                row["ends"][name] = steps
                 break
-            # 扰动直接作用于模拟器，结束后依靠真实反馈重新对准方块。
-            if name == "approach" and t < 6:
+            if not row["retries"] and ((name == "close" and t >= 20) or (name == "lower" and t >= 36)):
+                # 卡在桌面、碰到物体边缘或夹空。已有抓取接触时禁止松爪重抓。
+                if not grasped():
+                    row["retries"] += 1
+                    row["recovery"] = dict(stage=name, step=steps, tcp=x[9:12].tolist(),
+                                           target=target.tolist(), cube=robot.cube.pose.sp.p.tolist())
+                    phases = retry_pick(x[9:12], robot.cube.pose.sp.p, goal, FEEDBACK)
+                    break
+            if name == "approach" and t < 6 and not row["retries"]:
                 delta[:2] += offset
-            cmd = command(delta, grip)
-            env.step(cmd)
+            env.step(command(delta, stage.grip))
             steps += 1
             if steps > 274:
                 return dict(row, ok=False, stuck=name, steps=steps)
         else:
             return dict(row, ok=False, stuck=name, steps=steps)
-        row["ends"][name] = steps
     # 保留一个完整的终止动作窗口，避免只在策略开始撤手前形成最后一个训练样本。
     for _ in range(26):
         delta = target - ms.state(robot)[9:12]
@@ -158,28 +152,25 @@ class JointExpert:
 
 @register_policy("push")
 class PushExpert:
-    """原生 PushCube-v1 的笛卡尔推块示例，Panda 初始手腕朝下，目标位于 +X。"""
+    """Panda 推块。原生 PushCube 和自定义桌面共用接近、下压、推进动作。"""
 
     def __init__(self, env, cfg):
-        if cfg["env_id"] != "PushCube-v1" or cfg["robot_type"] != "panda" or cfg["actual_control"] != "pd_ee_delta_pose":
-            raise ValueError("推块专家仅支持 Panda + PushCube-v1 + pd_ee_delta_pose")
+        native = cfg["env_id"] == "PushCube-v1" and cfg["robot_type"] == "panda"
+        table = (cfg["env_id"] == "StarVLA-Tabletop-v1" and env.objective == "push"
+                 and cfg["robot_type"] in ("panda", "panda_wristcam"))
+        if not (native or table) or cfg["actual_control"] != "pd_ee_delta_pose":
+            raise ValueError("推块专家需要 Panda、推块任务和 pd_ee_delta_pose")
         if cfg["control_hz"] != 50:
             raise ValueError("Panda 推块增量脚本按 50 Hz 设计，请使用匹配的控制频率")
         self.horizon = cfg["horizon"]
-        self.position = env.obj.pose.sp.p.copy()
-        self.goal = env.goal_region.pose.sp.p.copy()
+        self.position = (env.obj if native else env.cube).pose.sp.p.copy()
+        self.goal = (env.goal_region if native else env.goal_site).pose.sp.p.copy()
+        self.half = float(env.cube_half_size) if native else box_contact(env.item)
 
     def __call__(self, obs):
-        pos = obs["state"][-7:-4].copy()
-        block = self.position
-        actions = []
-        for k in range(obs["step"], obs["step"]+self.horizon):
-            x = block[0]-.075 if k < 65 else min(self.goal[0]-.035, block[0]-.075+.004*(k-65))
-            target = np.array([x, block[1], .13 if k < 32 else .021])
-            delta = np.clip(target-pos, -.052, .052)
-            pos += delta*.17
-            actions.append([*(delta/.1), 0, 0, 0, -1])
-        return np.array(actions, dtype=np.float32)
+        steps = np.arange(self.horizon) + obs["step"]
+        targets = push_targets(self.position, self.goal, steps, half_width=self.half)
+        return cartesian_deltas(obs["state"][-7:-4], targets, gain=1., limit=.052)
 
 
 @register_policy("pick")
@@ -193,9 +184,10 @@ def pick_expert(env, cfg):
 
 
 def panda_table_expert(env, cfg):
-    if (env.objective not in ("place", "lift") or cfg["actual_control"] != "pd_ee_delta_pose"
-            or env.item.get("shape", "box") != "box" or list(env.item["half_size"]) != [.02]*3):
-        raise ValueError("桌面 Panda 专家仅支持末端位姿增量控制下的 4 cm 方块抓放和抬升")
+    if env.objective == "push":
+        return PushExpert(env, cfg)
+    if env.objective not in ("place", "lift") or cfg["actual_control"] != "pd_ee_delta_pose":
+        raise ValueError("桌面 Panda 专家需要末端位姿增量控制和已支持的任务")
     if cfg["control_hz"] != 50:
         raise ValueError("Panda 桌面增量脚本按 50 Hz 设计，请使用匹配的控制频率")
-    return Expert(env, cfg["horizon"])
+    return Expert(env, cfg["horizon"], box_contact(env.item))
