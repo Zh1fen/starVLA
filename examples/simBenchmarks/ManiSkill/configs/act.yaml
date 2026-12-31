@@ -3,8 +3,7 @@ seed: 17
 framework:
   name: ACT
   chunk_size: 24
-  image_keys: [front, wrist]
-  state_dim: 16
+  # 视角顺序、分辨率、状态和动作维度从示范绑定，显式指定时严格核对。
   n_obs_steps: 1
   pretrained_backbone_weights: ResNet18_Weights.IMAGENET1K_V1
   imagenet_normalization: true
@@ -22,6 +21,7 @@ datasets:
     #   rotation: rotation_6d
     #   gripper: continuous
     workers: 0
+    video_cache_mb: 512  # 每个数据加载进程在所有视角间平分
 trainer:
   stateful: true
   init_from_model: true

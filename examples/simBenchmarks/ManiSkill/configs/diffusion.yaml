@@ -1,0 +1,42 @@
+# 单帧视觉与本体状态。输出整个动作块，DDPM 使用训练集动作范围归一化。
+seed: 17
+framework:
+  name: DiffusionPolicy
+  chunk_size: 16
+  n_obs_steps: 1
+  pretrained_backbone: true
+  down_dims: [64, 128, 256]
+  diffusion_step_embed_dim: 128
+  n_groups: 8
+  kernel_size: 5
+  num_train_timesteps: 100
+  num_inference_steps: 10
+  obs_as_global_cond: true
+datasets:
+  vla_data:
+    per_device_batch_size: 8
+    validation_fraction: 0.125
+    alignment: latest
+    workers: 0
+    video_cache_mb: 512
+trainer:
+  stateful: true
+  init_from_model: true
+  strategy: ddp
+  max_train_steps: 2000
+  eval_interval: 250
+  save_interval: 500
+  logging_frequency: 10
+  gradient_accumulation_steps: 1
+  gradient_clipping: 1.0
+  learning_rate:
+    base: 0.0001
+  optimizer:
+    name: adamw
+    betas: [0.9, 0.999]
+    weight_decay: 0.0001
+    eps: 1.0e-8
+    fused: true
+  lr_scheduler_type: cosine
+  num_warmup_steps: 60
+  scheduler_specific_kwargs: {}

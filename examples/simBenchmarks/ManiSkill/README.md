@@ -17,7 +17,7 @@
 | 转换本体或调用规划器 | [资产转换](tools/prepare_piper_x.py)、[MPLib 规划](tools/plan.py) |
 | 修改公共执行接口 | [环境协议和控制结果](../../../starVLA/simulation/environment.py)、[闭环执行器](../../../starVLA/simulation/evaluator.py) |
 | 修改实时调度或渲染 | [时钟与推理线程](../../../starVLA/simulation/runtime.py)、[调度与动作缓冲](../../../starVLA/simulation/scheduling.py)、[时序统计](../../../starVLA/simulation/timing.py)、[进程与帧管理](../../../starVLA/simulation/renderer.py)、[场景快照与相机](../../../starVLA/simulation/maniskill/rendering.py) |
-| 修改策略加载或评测 | [ACT 适配](../../../starVLA/simulation/policy/act.py)、[旧 Panda 实验](../../../starVLA/simulation/policy/legacy.py) |
+| 修改策略加载或评测 | [策略权重适配](../../../starVLA/simulation/policy/checkpoint.py)、[旧 Panda 实验](../../../starVLA/simulation/policy/legacy.py) |
 
 [ManiSkill 后端](../../../starVLA/simulation/maniskill/)负责[插件注册](../../../starVLA/simulation/maniskill/registry.py)、[原生控制与物理回调](../../../starVLA/simulation/maniskill/environment.py)、原生轨迹和 RGB 渲染。公共执行器只使用环境接口。每个回合由采集或筛选入口重置主场景一次，按需恢复轨迹初态，再构建控制器。每次控制调用只下发一次原生动作，后端逐物理子步驱动时钟。录制时由原生录制器负责关闭底层环境。
 

@@ -127,7 +127,7 @@ def run_series(cfg, make, out, *, source=None, record=False, dataset=None, check
                 if not source and (record or dataset is not None):
                     # 关闭录制器时由 RecordEpisode 关闭底层环境。
                     kind = "policy" if checkpoint else "scripted"
-                    desc = f"ACT {checkpoint}" if checkpoint else f"{cfg['policy']} action replay"
+                    desc = f"{cfg.get('model_name', 'ACT')} {checkpoint}" if checkpoint else f"{cfg['policy']} action replay"
                     recording = native_recorder(env, out, kind=kind, description=desc)
                     owner.pop_all()
                     stack.callback(recording.close)

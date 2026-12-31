@@ -136,7 +136,7 @@ Phase 1 在 [robot](../../starVLA/simulation/robot/) 中分开本体、离线运
 
 ### 历史实验与通用路径隔离
 
-[ACT 适配](../../starVLA/simulation/policy/act.py)读取训练配置和本体说明。[旧 Panda 平移与可选特征](../../starVLA/simulation/policy/legacy.py)只在显式启用相应实验时改变输入或标签。默认路径验证双 RGB 和本体状态，Panda 为 16 维，PiPER X 为 15 维。
+[策略权重适配](../../starVLA/simulation/policy/checkpoint.py)读取训练配置和本体说明。[旧 Panda 平移与可选特征](../../starVLA/simulation/policy/legacy.py)只在显式启用相应实验时改变输入或标签。默认路径验证双 RGB 和本体状态，Panda 为 16 维，PiPER X 为 15 维。
 
 - [x] **D05.1 · P1** 将首帧红色参照、时间编码、锚点噪声和其他实验性特征按配置显式启用，隔离训练与推理的专有处理。用无红色目标、无任务真值、无计时输入运行默认策略，核对实际特征仍为双 RGB 和 16 维本体。更换相机与跨回合重置时不复用旧参照。
 - [x] **D05.2 · P1** 用固定观测比较新旧预处理、反归一化、预测目标与下发指令。实测配置齐全的相对平移和原生动作权重。旧 `tcp_targets` 和时间特征用定值样例验证。按本轮允许重训的决定，移除初版单文件和缺少控制器信息时的猜测加载，改验明确报错和当前配方重训。

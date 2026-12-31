@@ -497,6 +497,7 @@ def test_anchor_noise_keeps_overlapping_windows_and_validation_clean(monkeypatch
     data.horizon, data.noise = 2, .015
     data.images = []
     data.train_mask = np.array([True, True, False, False, False])
+    data.window_mask = np.array([True, True, False, True, False])
     data.anchors = np.zeros((5, 3), np.float32)
     data.states = np.zeros((5, 16), np.float32)
     data.actions = np.zeros((5, 7), np.float32)
@@ -620,7 +621,7 @@ def test_default_act_uses_only_images_and_proprioception(tmp_path, monkeypatch, 
             calls.append(examples[0])
             return dict(normalized_actions=np.zeros((1, 3, command_dim), np.float32))
 
-    monkeypatch.setitem(sys.modules, "starVLA.model.framework.VM4A.ACT", SimpleNamespace(ACT=Model))
+    monkeypatch.setattr("starVLA.simulation.policy.checkpoint.create_model", Model)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     cameras = {"side": "lab_camera", "inside": "tool_camera"}
     env = dict(robot_type=uid, actual_control="pd_joint_pos", control_hz=50,

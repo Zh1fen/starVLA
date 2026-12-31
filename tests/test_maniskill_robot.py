@@ -658,7 +658,6 @@ def test_training_and_deployment_reject_misordered_layout(field):
 
 
 def test_native_checkpoint_inherits_only_recorded_guard(tmp_path, monkeypatch):
-    import sys
     import torch
     from omegaconf import OmegaConf
     from starVLA.simulation.policy import load_policy
@@ -676,7 +675,7 @@ def test_native_checkpoint_inherits_only_recorded_guard(tmp_path, monkeypatch):
         def eval(self):
             return self
 
-    monkeypatch.setitem(sys.modules, "starVLA.model.framework.VM4A.ACT", SimpleNamespace(ACT=Model))
+    monkeypatch.setattr("starVLA.simulation.policy.checkpoint.create_model", Model)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     r = robot("piper_x")
     mode = "pd_ee_delta_pose"
@@ -790,9 +789,13 @@ def test_act_validates_native_dataset_without_kinematic_spec(tmp_path, monkeypat
 
     data.hf_dataset = SimpleNamespace(select_columns=lambda keys: SimpleNamespace(with_format=lambda fmt: Table()))
     monkeypatch.setattr(lerobot, "LeRobotDataset", lambda **kw: data)
-    monkeypatch.setattr(train, "read_view", lambda *a: np.zeros((4, 4, 4, 3), np.uint8))
+    monkeypatch.setattr("starVLA.simulation.data.dataset.read_view",
+                        lambda *a: np.zeros((4, 4, 4, 3), np.uint8))
+    columns.update(index=np.arange(4), frame_index=np.tile([0, 1], 2), timestamp=np.tile([0., .05], 2))
     (tmp_path/"meta").mkdir()
     (tmp_path/"meta/starvla.json").write_text(json.dumps(spec))
+    (tmp_path/"meta/replay.jsonl").write_text("".join(
+        json.dumps(dict(episode=i, verified=True, steps=2, seed=i))+"\n" for i in (0, 1)))
     cfg = OmegaConf.create(dict(seed=1, framework=dict(chunk_size=2),
                                 datasets=dict(vla_data=dict(alignment="latest", validation_fraction=.5))))
     if fault in ("valid", "qpos_valid"):
@@ -859,7 +862,6 @@ def test_slow_policy_targets_preserve_rotation_grip_and_duration(uid, space, rep
 
 @pytest.mark.parametrize("uid", ROBOTS)
 def test_model_clock_and_servo_clock_have_different_specs(uid, tmp_path, monkeypatch):
-    import sys
     import torch
     from omegaconf import OmegaConf
     from starVLA.simulation.policy import load_policy
@@ -890,7 +892,7 @@ def test_model_clock_and_servo_clock_have_different_specs(uid, tmp_path, monkeyp
         def eval(self):
             return self
 
-    monkeypatch.setitem(sys.modules, "starVLA.model.framework.VM4A.ACT", SimpleNamespace(ACT=Model))
+    monkeypatch.setattr("starVLA.simulation.policy.checkpoint.create_model", Model)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     def save():
         OmegaConf.save(OmegaConf.create(dict(framework=fw, datasets=dict(vla_data=data))), tmp_path/"config.yaml")

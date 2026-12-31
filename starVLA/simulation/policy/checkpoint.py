@@ -1,4 +1,4 @@
-"""ACT 仿真适配。等待动作生效的期间，已解码的目标固定在请求时刻的坐标系。"""
+"""仿真权重适配。等待动作生效的期间，已解码的目标固定在请求时刻的坐标系。"""
 from pathlib import Path
 
 import numpy as np
@@ -6,6 +6,7 @@ import numpy as np
 from ..scheduling import ActionSpec
 from ..robot.embodiment import check_guard_version, check_interface, validate_layout
 from . import legacy
+from .models import check_policy_spec, create_model
 
 
 def normalize(x, spec, inverse=False):
@@ -47,7 +48,7 @@ def load_policy(checkpoint, cfg):
     if root.name in ("checkpoints", "final_model"):
         root = root.parent
     if not (root / "config.yaml").is_file():
-        raise ValueError("ACT 权重缺少 config.yaml，无法确定动作语义，请用当前示范重新训练")
+        raise ValueError("模型权重缺少 config.yaml，无法确定动作语义，请用当前示范重新训练")
     saved = OmegaConf.load(root / "config.yaml")
     d = saved.datasets.vla_data
     if not d.get("simulation") or not d.simulation.get("actual_control"):
@@ -98,13 +99,16 @@ def load_policy(checkpoint, cfg):
             runtime.setdefault("ik_guard_version", guard_version)
         check_interface(simulation, runtime)
     order = [cameras.index(key) for key in f["image_keys"]]
-    f["pretrained_backbone_weights"] = None
-    from starVLA.model.framework.VM4A.ACT import ACT
+    check_policy_spec(f, d)
+    if f.name == "ACT":
+        f.pretrained_backbone_weights = None
+    else:
+        f.pretrained_backbone = False
 
     weights = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if "framework" in weights:
         raise ValueError("不再支持无独立动作说明的初版 act.pt，请重新训练")
-    model = ACT(OmegaConf.create({"framework": f}))
+    model = create_model(OmegaConf.create({"framework": f}))
     model.load_state_dict(weights, strict=True)
     model.to("cuda" if torch.cuda.is_available() else "cpu").eval()
     if norm:
@@ -127,6 +131,8 @@ def load_policy(checkpoint, cfg):
         predict.codec = codec
     elif mode != "native":
         predict.to_control = legacy.tcp_control
+    cfg["model_name"] = f.name
+    cfg["policy"] = "act_checkpoint" if f.name == "ACT" else "diffusion_checkpoint"
     predict.action_spec = spec
     spec.bind(cfg, "checkpoint")
     predict.supports_warmup = True
