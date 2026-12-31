@@ -1,6 +1,6 @@
 # ManiSkill 技术债与验收清单
 
-**共 9 项技术债，分为 42 个验收子项。截至 Phase 3.1 已通过 22 个子项，19 个待验收，另有 1 个持续执行。** 这里记录后续要做的工作。已有成果和实验指标见[仿真回归](experiments/maniskill-simulation.md)和[Panda ACT](experiments/maniskill-panda-act.md)。具体命令见[操作手册](../../examples/simBenchmarks/ManiSkill/README.md)。
+**共 9 项技术债，分为 42 个验收子项。截至 Phase 4 自动验证已通过 33 个子项，8 个待验收，另有 1 个持续执行。** 这里记录后续要做的工作。已有成果和实验指标见[仿真回归](experiments/maniskill-simulation.md)和[Panda ACT](experiments/maniskill-panda-act.md)。具体命令见[操作手册](../../examples/simBenchmarks/ManiSkill/README.md)。
 
 已保存基线，验证 Franka Panda 和 PiPER X 的动作与运动学，完成仿真接口、独立渲染、ACT 专项逻辑和基础异步调度的整改。P0 先固定基线和接口，P1 再验证扩展与可比性，P2 开展新算法和规模化实验。这是工作顺序建议，编号沿用最初审查顺序。每条只在一处勾选，跨项依赖按编号引用。
 
@@ -42,7 +42,7 @@ Phase 表示依赖顺序，P0、P1、P2 表示优先级。表中每个子项只�
 3. 当主项所列工作及依赖都有证据，再更新表中状态。若范围变化，保留原编号、调整原因与替代项。拆分和合并不应让剩余工作消失。后续回归失败时重新打开对应子项。
 4. 交接时列出这次通过了什么、仍缺什么、下一项从哪里开始。旧测试通过只说明已覆盖的行为仍成立。新功能还需要能暴露原问题的用例。
 
-**下一步是 Phase 4。** 先核对配置来源、原生轨迹与 LeRobot 行的对应关系、训练和验证的同源隔离，再拆分样本读取和训练入口。沿用固定实验对照，训练恢复、PiPER X 学习策略和第二个真实模型各自验收。RTC 与动态任务仍在 Phase 5。
+**Phase 4 自动验证已完成。** 数据、专家、配置、并行采集、训练恢复和 PiPER X ACT 闭环已有归档。真人遥操作留待后测，DiffusionPolicy 还没有成功闭环。下一步进入 Phase 5，先设计动态任务和标准评测协议。
 
 Phase 1 在 [robot](../../starVLA/simulation/robot/) 中分开本体、离线运动学和动作表示，见[动作实验](experiments/maniskill-simulation.md#phase-1-动作与运动学)。Phase 2 将仿真器专有实现和策略适配分别整理到 [maniskill](../../starVLA/simulation/maniskill/) 和 [policy](../../starVLA/simulation/policy/)，见[回归与限定范围](experiments/maniskill-simulation.md#phase-2-仿真接口与独立渲染)。
 
@@ -256,6 +256,18 @@ STARVLA_TEST_PHYSICS=1 STARVLA_TEST_PLANNER=1 python -m pytest -q tests/test_man
 | D03.3 | 旧刷新、显式 Hz 和外接调度器 | 三模式各 12 步，固定第 3 步返回时同步取 A0、异步取 A3。外接调度器 3 步来源为 0、0、2。与旧实现逐步对照 72 组、28,800 步一致 | `test_existing_refresh_trace`、`gpu03/plugin.json`、`legacy.json` | 通过，基础策略为整块替换 |
 | D03.4 | 过期、替换、保持与停止 | 1,240 组动作时间表，共 148,334 次取样。检查部分过期、整块失效、同步碰撞、异常返回、取消延迟和新回合隔离 | `logs/red08.log`、`logs/properties03.log`、`test_worker_shutdown_discards_tail_and_cancels_injected_delay` | 通过，无法强制抢占外部策略 |
 | D03.5 | 同种子空策略、脚本与旧 ACT | 正反序 22 个短回合，另测 7 组频率与延迟。核对 4,700 控制步、47,000 个物理步的截止时间，按模式记录 CPU 成本、相机和推理时序。另跑 8 个交替对照回合 | `compare02_pooled.json`、`cross_report.json`、`pooled.py` | 通过，共享机仍有超时 |
+| D04.1 | 数据切分与统计 | 48 回合按种子分组，窗口不跨回合，统计只看训练行，同源重复和跨回合窗口均被拒绝 | `tests/test_maniskill_data.py`、`leak01/` | 通过，证据见[Phase 4 数据页](experiments/maniskill-data.md) |
+| D04.2 | 视频按需读取 | 64 MiB 与 1,536 MiB 缓存固定样本哈希一致，峰值 RSS 742 与 1,918 MiB，官方 RGB 转换另测 | `loader01/`、`video00/`、`video01/`、`convert02/` | 通过，吞吐按缓存预算解释 |
+| D04.3 | 模型输入输出契约 | ACT 与 DiffusionPolicy 均记录视角、状态、动作、归一化、块长和频率，缺少本体或控制器元数据时拒绝 | `starVLA/simulation/policy/models.py`、`dptrain01/model/config.yaml` | 通过，DiffusionPolicy 闭环仍待改善 |
+| D04.4 | 训练、重载与恢复 | ACT 和 DiffusionPolicy 均完成中断 2 步、恢复到 4 步与连续训练逐项一致，PiPER ACT 10/10，分布外 6/10 | `resume01/`、`dp02/`、`piper_hold01/`、`shift01/` | 通过，第二模型当前仅接口和失败闭环证据 |
+| D04.5 | 原生记录与派生来源 | HDF5、LeRobot、种子、控制器、源回合和动作摘要一致，官方转换 12 回合 890 帧像素与表格逐项一致 | `native01/`、`official_match02/`、`provenance.py` | 通过，失败和中断不发布半成品 |
+| D04.6 | 在线观测和重放区分 | 在线、重放、官方重渲染分别写入观测和时序来源，控制、相机、帧号和动作 UID 均复核 | `native01/`、`tests/test_maniskill_data.py` | 通过，只有在线日志用于延迟分析 |
+| D06.1 | 配置覆盖和冲突 | 内置默认、YAML、权重、原始轨迹和命令行来源均导出，模型与专家、刷新率与推理率冲突会拒绝 | `configs/cli.py`、`tests/test_maniskill_config.py` | 通过 |
+| D06.2 | 入口分区和兼容 | 检查、采集、合并、回放、转换、评测、筛选和遥操作已分组，保留旧入口并保护已有目录 | `run.py`、`configs/cli.py`、`tests/test_maniskill_config.py` | 通过 |
+| D06.3 | 依赖和无头路径 | 主环境不加载 MPLib，规划环境隔离 NumPy 1.26.4，CPU 检查、GPU 无头、网页和桌面路径分别记录 | `runtime_versions`、`config.json`、`tests/test_maniskill_config.py` | 通过 |
+| D08.1 | 任务、本体、资产和学习范围 | Panda、PiPER X、官方 PickCube、推块、抬升和放置逐项列出注册、渲染、专家、数据和闭环状态 | `skills01/matrix.json`、[Phase 4 数据页](experiments/maniskill-data.md) | 通过，换网格仍需重新验收 |
+| D08.2 | 技能复用和遥操作来源 | 抓放、推块、抬升、失败恢复已复用，文件流和网页动作 140/140 接口一致，真人完成率和用时留待后测 | `skills02/`、`tele01/`、`experts/skills.py` | 自动部分通过，真人部分待测 |
+| D08.5 | 并行采集隔离 | 24 回合重建场景后单进程与双进程逐项一致，4 回合复测仍 4/4，来源和合并编号独立 | `par03/`、`par04/`、`parallel.py` | 通过，显存随进程数增加 |
 | D05.1 | 默认特征和单独启用的旧实验 | 无红色、无任务真值、无计时字段的两种本体测试。另验两回合训练与推理特征、调换视角、重置、锚点扰动 | `test_default_act_uses_only_images_and_proprioception`、`test_optional_features_reset_and_match_training` | 通过 |
 | D05.2 | 两个有配置的真实 ACT 和定值样例 | 两组固定观测各做 5 项对照，共 20 个数组最大差 0。2 组新配方各更新一步并重载 | `before.npz`、`after2.npz`、`logs/train01.log` | 通过，初版单文件须重训 |
 | D05.3 | 两本体、两空间、两种表示 | 16/16 已知目标物理执行，8/8 组 ACT 更新重载，列错序、相机与动作空间冲突均拒绝 | `logs/accept01.log`、`logs/matrix02.log`、`train01/` | 通过，完整训练归 D04 |
