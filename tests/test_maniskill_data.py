@@ -132,3 +132,110 @@ def test_diffusion_numerics_and_model_contract():
     model = SimpleNamespace(_ema=SimpleNamespace(optimization_step=0))
     restore_progress(model, 9)
     assert model._ema.optimization_step == 9
+
+
+def test_control_and_camera_match_the_observations():
+    from starVLA.simulation.recorder import check_trace
+    from copy import deepcopy
+
+    state = np.arange(3)
+    image = dict(episode_id=0, frame_id=4, tick=0, captured=1., available=1.1)
+    frames, trace = [], dict(camera=[image], control=[])
+    for k in (0, 1):
+        frames.append((dict(image, state=state+k, current_state=state+k,
+                            camera_state=state, state_tick=k*10), None))
+        trace["control"].append(dict(episode_id=0, frame_id=4, frame_tick=0, step=k, state_tick=k*10,
+                                     observed=1.2+k, issued=1.3+k, applied=1.4+k, end=1.5+k))
+    cfg = dict(physics_hz=500, control_hz=50, alignment="latest")
+    assert check_trace(frames, trace, cfg) == 10
+    for change in (dict(step=2), dict(frame_id=3), dict(frame_tick=5), dict(observed=1.), dict(state_tick=3)):
+        broken = deepcopy(trace)
+        broken["control"][1].update(change)
+        with pytest.raises(ValueError):
+            check_trace(frames, broken, cfg)
+    cfg["alignment"] = "aligned"
+    with pytest.raises(ValueError):
+        check_trace(frames, trace, cfg)
+    trace["control"][1]["state_tick"] = 0
+    frames[1][0].update(state=state, state_tick=0)
+    assert check_trace(frames, trace, cfg) == 10
+
+
+def test_partial_capture_is_not_a_dataset(tmp_path):
+    from starVLA.simulation.maniskill.trajectory import recording_output, Trajectories
+
+    with pytest.raises(KeyboardInterrupt):
+        with recording_output(tmp_path) as stage:
+            (stage/"trajectory.h5").write_bytes(b"partial")
+            raise KeyboardInterrupt
+    assert not list(tmp_path.iterdir())
+    (tmp_path/".recording").touch()
+    with pytest.raises(ValueError, match="尚未提交"):
+        Trajectories(tmp_path)
+
+
+def test_conversion_records_actual_duration_and_trajectory():
+    from starVLA.simulation.maniskill.trajectory import conversion_metrics
+
+    def group(n):
+        state = np.zeros((n+1, 15))
+        state[:, 13] = np.linspace(0., 1., n+1)
+        item = np.zeros((n+1, 3))
+        item[:, 1] = np.linspace(0., .4, n+1)
+        return {"actions": np.zeros((n, 2)), "env_states/actors": {"item": item},
+                "env_states/articulations": {"arm": state}}
+
+    x, y = group(2), group(4)
+    y["env_states/actors"]["item"][-1, 2] = .01
+    v = conversion_metrics(x, y, dict(control_hz=10), dict(control_hz=20))
+    assert v["input_seconds"] == v["output_seconds"] == .2
+    assert v["actors"]["item"]["final"] == pytest.approx(.01)
+    assert v["joints"]["arm"]["peak"] == 0
+    y["env_states/actors"]["item"][0, 2] = .01
+    with pytest.raises(ValueError, match="初态"):
+        conversion_metrics(x, y, dict(control_hz=10), dict(control_hz=20))
+
+
+def test_pixel_statistics_over_all_samples():
+    from starVLA.simulation.maniskill.export import _pixel_stats
+
+    rgb = np.random.default_rng(78).integers(0, 256, size=(23, 13, 6, 3), dtype=np.uint8)
+    hist = np.stack([np.bincount(a.ravel(), minlength=256) for a in np.moveaxis(rgb, -1, 0)])
+    stats = _pixel_stats(hist, len(rgb))
+    for name in ("mean", "std", "min", "max"):
+        values = getattr(np, name)(rgb/255., axis=(0, 1, 2))
+        np.testing.assert_allclose(np.squeeze(stats[name]), values)
+
+
+def test_qpos_only_conversion_checks_trajectory():
+    from starVLA.simulation.maniskill.trajectory import conversion_metrics
+
+    src = {"actions": np.zeros((2, 1)), "obs/agent/qpos": np.array([[0.], [.3], [1.]])}
+    ref = dict(control_hz=20)
+    target = {"actions": np.zeros((2, 1))}
+    with pytest.raises(ValueError, match="关节轨迹"):
+        conversion_metrics(src, target, ref, ref)
+    target["obs/agent/qpos"] = np.array([[0.], [.8], [1.]])
+    assert conversion_metrics(src, target, ref, ref)["joints"]["qpos"]["peak"] == pytest.approx(.5)
+
+
+def test_export_rejects_modified_action_or_frame(tmp_path):
+    from starVLA.simulation.data.provenance import verify_export, action_id, dataset_meta
+
+    m = dataset_meta(dict(env_id="Test", actual_control="joint", control_hz=10, physics_hz=100,
+                          alignment="latest"), "replay")
+    data = {"control_tick": np.array([0, 10]), "observation.camera_tick": np.array([0, 0]),
+            "observation.state_tick": np.array([0, 10]), "observation.frame_id": np.array([0, 0]),
+            "timing": np.zeros((2, 4)), "action": np.zeros((2, 1))}
+    uid = action_id("Test", 4, "joint", data["action"])
+    (tmp_path/"meta").mkdir()
+    (tmp_path/"meta/replay.jsonl").write_text(json.dumps(
+        dict(seed=4, action_uid=uid, export_uid=uid, source_uid=uid)))
+    verify_export(tmp_path, m, data, [(0, 2)])
+    for key in data:
+        copy = {k: v.copy() for k, v in data.items()}
+        copy[key].flat[0] += 1
+        with pytest.raises(ValueError):
+            verify_export(tmp_path, m, copy, [(0, 2)])
+    with pytest.raises(ValueError, match="来源"):
+        verify_export(tmp_path, dict(m, timing_origin="online"), data, [(0, 2)])

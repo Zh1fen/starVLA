@@ -20,6 +20,8 @@ def create_dataset(path, cfg):
         "action": dict(dtype="float32", shape=(len(names),), names=names),
         **{"observation.images."+name: image.copy() for name in cfg["cameras"]},
         "observation.camera_tick": dict(dtype="int64", shape=(1,), names=["physics_tick"]),
+        "observation.frame_id": dict(dtype="int64", shape=(1,), names=["camera_frame"]),
+        "control_tick": dict(dtype="int64", shape=(1,), names=["physics_tick"]),
         "timing": dict(dtype="float32", shape=(4,),
                        names=["captured_s", "available_s", "observed_s", "applied_s"]),
     }
@@ -33,7 +35,36 @@ def create_dataset(path, cfg):
                                  video_backend="pyav", image_writer_threads=4)
 
 
-def save_episode(dataset, frames, task, trace, spec=None):
+def check_trace(frames, trace, cfg):
+    """逐控制步检查在线观测身份、因果顺序与状态对齐，回放仅核对本次重渲染。"""
+    stride, remainder = divmod(cfg["physics_hz"], cfg["control_hz"])
+    if remainder or not stride or not frames or len(frames) != len(trace["control"]):
+        raise ValueError("控制步与仿真时钟或动作长度不一致")
+    views = {(f["episode_id"], f["frame_id"]): f for f in trace["camera"]}
+    if len(views) != len(trace["camera"]):
+        raise ValueError("重复的相机回执")
+    aligned = cfg["alignment"] == "aligned"
+    previous = -1
+    for i, ((obs, _), step) in enumerate(zip(frames, trace["control"], strict=True)):
+        key = (step["episode_id"], step["frame_id"])
+        frame = views.get(key)
+        if (frame is None or key != (obs["episode_id"], obs["frame_id"]) or i != step["step"]
+                or not previous <= obs["tick"] <= i*stride or obs["tick"] != step["frame_tick"]
+                or any(obs[k] != frame[k] for k in ("tick", "captured", "available"))):
+            raise ValueError(f"第 {i} 步图像与相机日志不符")
+        previous = obs["tick"]
+        if (step["state_tick"] != obs["state_tick"] or obs["state_tick"] != (previous if aligned else i*stride)
+                or not np.array_equal(obs["state"], obs["camera_state" if aligned else "current_state"])):
+            raise ValueError(f"第 {i} 步本体状态与对齐配置不符")
+        times = [obs["captured"], obs["available"], step["observed"], step["issued"], step["applied"], step["end"]]
+        if not np.isfinite(times).all() or np.any(np.diff(times) < 0):
+            raise ValueError(f"第 {i} 步相机、观测或执行时序不合法")
+    return stride
+
+
+def save_episode(dataset, frames, task, trace, cfg):
+    stride = check_trace(frames, trace, cfg)
+    spec = cfg.get("robot_spec")
     views = [k for k in dataset.meta.features if k.startswith("observation.images.")]
     if spec is not None:
         from .robot.action import native_targets
@@ -48,6 +79,8 @@ def save_episode(dataset, frames, task, trace, spec=None):
         dataset.add_frame({
             **({"controller.target": targets[i], "observation.gripper_width": widths[i:i+1]}
                if spec is not None else {}),
+            "observation.frame_id": np.array([obs["frame_id"]], dtype=np.int64),
+            "control_tick": np.array([i*stride], dtype=np.int64),
             "observation.state": obs["state"],
             "observation.current_state": obs["current_state"],
             "observation.camera_state": obs["camera_state"],
@@ -97,8 +130,12 @@ def dataset_writer(path, cfg):
             with (work / "meta/replay.jsonl").open("x") as log:
                 def add(frames, trace, stats):
                     index = ds.num_episodes
-                    save_episode(ds, frames, cfg["instruction"], trace, cfg.get("robot_spec"))
+                    save_episode(ds, frames, cfg["instruction"], trace, cfg)
+                    from .data.provenance import action_id
                     row = dict(episode=index, verified=True, **stats)
+                    if "data_version" in cfg:
+                        row["export_uid"] = action_id(cfg["env_id"], stats["seed"], cfg["actual_control"],
+                                                      np.stack([u for _, u in frames]))
                     print(json.dumps(row), file=log, flush=True)
                     return index
 

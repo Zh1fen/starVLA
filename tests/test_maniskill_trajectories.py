@@ -453,7 +453,7 @@ def test_verify_terminal_state_and_ik(monkeypatch, record, fault):
     assert result["replay_actor_max_error_m"] == pytest.approx(.01 if fault == "actor" else 0.)
 
 
-@pytest.mark.parametrize("fault", ["none", "ik", "action"])
+@pytest.mark.parametrize("fault", ["none", "ik", "action", "controller"])
 def test_official_same_control_is_guarded_and_atomic(tmp_path, monkeypatch, fault):
     import torch
     from starVLA.simulation.maniskill import trajectory
@@ -497,7 +497,9 @@ def test_official_same_control_is_guarded_and_atomic(tmp_path, monkeypatch, faul
 
     def record(env, folder, *_):
         folder.mkdir(exist_ok=True)
-        sample(folder, np.full((3, 7), .1 if fault == "action" else 0., np.float32))
+        fake = sample(folder, np.full((3, 7), .1 if fault == "action" else 0., np.float32)).with_suffix(".json")
+        if fault != "controller":
+            fake.write_text(fake.read_text().replace("pd_joint_pos", mode))
         return env
 
     # 使用 ManiSkill 官方循环本身，包括它在每回合开始时调用的 reset。
@@ -511,7 +513,8 @@ def test_official_same_control_is_guarded_and_atomic(tmp_path, monkeypatch, faul
         with pytest.raises(FileExistsError):
             trajectory.replay_official(archive, cfg, make, out, target_control=mode)
     else:
-        with pytest.raises((ValueError, RuntimeError), match="拒绝|官方回放动作"):
+        message = "控制器不符" if fault == "controller" else "拒绝|官方回放动作"
+        with pytest.raises((ValueError, RuntimeError), match=message):
             trajectory.replay_official(archive, cfg, make, out, target_control=mode)
         assert not out.exists()
     assert len(solvers) == 3 and all("compute_ik" not in vars(item) for item in solvers)
@@ -531,3 +534,33 @@ def test_checkpoint_drops_inherited_expert_options_but_rejects_explicit(option, 
         run.prepare(parser.parse_args(argv + ["--"+key.replace("_", "-"), str(value)]), parser, raw)
     with pytest.raises(SystemExit):
         run.prepare(parser.parse_args(argv + ["--policy", "hold"]), parser, raw)
+
+
+def test_merged_copy_nested_source_and_tamper(tmp_path):
+    import shutil
+
+    for i, tag in enumerate(("a", "b", "c")):
+        folder = tmp_path/tag
+        folder.mkdir()
+        sample(folder, np.full((3, 2), .1*i, np.float32))
+    shutil.copytree(tmp_path/"a", tmp_path/"copy")
+    with pytest.raises(ValueError, match="重复"):
+        run.merge_native([tmp_path/"a", tmp_path/"copy"], tmp_path/"bad")
+    assert not (tmp_path/"bad").exists()
+    merged, nested = tmp_path/"ab", tmp_path/"abc"
+    run.merge_native([tmp_path/"a", tmp_path/"b"], merged)
+    run.merge_native([merged, tmp_path/"c"], nested)
+    first, second = Trajectories(merged), Trajectories(nested, start=2, count=2)
+    assert first.origins[3]["source_uid"] == second.origins[3]["source_uid"]
+    assert second.origins[3]["source_path"] == str(tmp_path/"b/trajectory.h5")
+    assert second.origins[3]["source_episode"] == 2
+    with pytest.raises(ValueError, match="重复"):
+        run.merge_native([merged, tmp_path/"a"], tmp_path/"bad")
+    with h5py.File(nested/"trajectory.h5", "a") as h5:
+        h5["traj_3/actions"][0] = .4
+    with second.open() as raw, pytest.raises(ValueError, match="来源清单"):
+        second.read(raw, second.rows[1], env_stub())
+    with h5py.File(tmp_path/"c/trajectory.h5", "a") as h5:
+        h5["traj_0/success"] = [True, True, False]
+    with pytest.raises(ValueError, match="失败"):
+        run.merge_native([merged, tmp_path/"c"], tmp_path/"bad")

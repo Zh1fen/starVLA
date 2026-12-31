@@ -5,6 +5,7 @@ import numpy as np
 
 from ..policy import legacy, normalize
 from ..policy.models import configure_framework, policy_spec
+from .provenance import verify_export
 from .video import read_view
 
 
@@ -284,8 +285,12 @@ class Demonstrations:
             for field in ("observation.current_state", "controller.target", "observation.gripper_width"):
                 if field not in fields and field in data.meta.features:
                     fields.append(field)
+        if "data_version" in simulation and simulation.get("observation") != "qpos":
+            fields.extend(["observation.frame_id", "control_tick", "observation.camera_tick",
+                           "observation.state_tick", "timing"])
         columns = data.hf_dataset.select_columns(fields).with_format("numpy")[:]
         check_rows(columns, bounds, d.fps)
+        verify_export(root, simulation, columns, bounds)
         x, a = columns[key], columns["action"]
         if x.shape != (len(data), f.state_dim) or a.shape != (len(data), f.action_dim):
             raise ValueError("实际状态或动作数组与 LeRobot 特征维度不一致")

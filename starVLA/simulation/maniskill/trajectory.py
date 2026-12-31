@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from .. import maniskill as ms
+from ..data.provenance import lineage, load_origins, write_origins
 
 
 def _seed(episode):
@@ -114,13 +115,15 @@ class Episode:
 class Trajectories:
     """只读取清单和选中的回合。HDF5 输入不依赖本项目的 record.json。"""
 
-    def __init__(self, path, start=0, count=None):
+    def __init__(self, path, start=0, count=None, *, _staging=False):
         path = Path(path)
         if path.is_dir():
             path = path / "trajectory.h5"
         if path.suffix == ".json":
             path = path.with_suffix(".h5")
         self.path = path
+        if path.name == "trajectory.h5" and (path.parent/".recording").exists():
+            raise ValueError("原生录制尚未提交，请检查采集日志")
         self.native = path.suffix in (".h5", ".hdf5")
         self.recorded = {}
         source_ids = None
@@ -134,6 +137,8 @@ class Trajectories:
             if path.name == "trajectory.h5" and settings.is_file():
                 record = json.loads(settings.read_text())
                 self.recorded = record["cfg"]
+                if record.get("data_version") == 1 and not _staging and not (path.parent/"sources.jsonl").is_file():
+                    raise ValueError("版本 1 的原生轨迹缺少 sources.jsonl，无法核对来源")
                 source_ids = record.get("source_ids")
                 if record.get("saved", len(rows)) != len(rows):
                     raise ValueError("采集数量与原生清单不符")
@@ -159,17 +164,20 @@ class Trajectories:
                 or len(set(source_ids)) != len(source_ids)):
             raise ValueError("原始回合映射不完整或重复")
         self.source_ids = dict(zip(ids, source_ids, strict=True))
-        self.rows = rows[start:] if count is None else rows[start:start + count]
-        for row in self.rows:
+        for row in rows:
             seed = row["episode_seed"] = _seed(row)
             row["reset_kwargs"] = dict(row.get("reset_kwargs") or {}, seed=seed)
+
+        self.origins = load_origins(path, rows)
+        self.rows = rows[start:] if count is None else rows[start:start + count]
 
     def settings(self):
         """动作和物理参数跟随原始轨迹，渲染设备与插件由运行方指定。"""
         cfg = dict(self.recorded)
         for key in ("modules", "policy", "render_device", "checkpoint", "dataset", "replay",
                     "teleop_port", "teleop_input", "attempts", "per_cell", "fixed_steps", "reset_options",
-                    "inference_hz", "action_hz", "timing_sources", "action_spec", "scheduler"):
+                    "inference_hz", "action_hz", "timing_sources", "action_spec", "scheduler",
+                    "operation", "config_sources", "model_name", "observation_source", "timing_origin"):
             cfg.pop(key, None)
         if self.native and not self.recorded:
             kwargs = dict(self.env_info.get("env_kwargs") or {})
@@ -224,6 +232,8 @@ class Trajectories:
             raise ValueError(f"示范控制器 {row['control_mode']} 与当前环境 {env.agent.control_mode} 不符")
         if require_success and (row.get("success") is False or ("success" in group and not group["success"][-1])):
             raise ValueError(f"轨迹 {row['episode_id']} 标记为失败，不能写入训练集")
+        if row["episode_id"] in self.origins:
+            lineage(self, row, group["actions"])
         actions = _actions(group["actions"], env.single_action_space, steps)
         return Episode(seed, actions, row["reset_kwargs"].get("options"),
                        states=group.get("env_states"), qpos=group.get("obs/agent/qpos"))
@@ -243,6 +253,7 @@ def merge_native(paths, out):
         raise ValueError("不能重复合并同一份轨迹")
     first = archives[0]
     control = first.rows[0]["control_mode"]
+
     def action_layout(group, steps):
         if hasattr(group, "keys"):
             return {key: action_layout(value, steps) for key, value in group.items()}
@@ -268,15 +279,17 @@ def merge_native(paths, out):
                 idx = row["episode_id"]
                 if f"traj_{idx}/actions" not in data:
                     raise ValueError(f"缺少轨迹 {archive.path} / traj_{idx} 的动作")
-                current = action_layout(data[f"traj_{idx}/actions"], row["elapsed_steps"])
+                group = data[f"traj_{idx}"]
+                if row.get("success") is False or ("success" in group and not group["success"][-1]):
+                    raise ValueError(f"轨迹 {idx} 标记为失败，不能合并入示范")
+                current = action_layout(group["actions"], row["elapsed_steps"])
                 if not current or (layout is not None and layout != current):
                     raise ValueError("原始动作布局不一致，不能合并")
                 layout = current
-                origins.append(dict(episode_id=len(origins), path=str(archive.path), episode=idx,
-                                    source_type=archive.source_type, source_desc=archive.source_desc,
-                                    seed=row["episode_seed"], steps=row["elapsed_steps"]))
+                origins.append(lineage(archive, row, group["actions"], output_id=len(origins)))
     with output_directory(out) as work:
         work.mkdir()
+        write_origins(work, origins)
         merge_trajectories(str(work / "trajectory.h5"), [str(p) for p in inputs])
         # 上游默认沿用第一份归档的来源描述。不同采集方式合并时按回合保留来源。
         manifest = work / "trajectory.json"
@@ -286,18 +299,71 @@ def merge_native(paths, out):
         meta["source_desc"] = "StarVLA 合并轨迹，逐回合来源见 sources.jsonl"
         manifest.write_text(json.dumps(meta, indent=2, ensure_ascii=False))
         merged = Trajectories(work)
-        with merged.open() as data, (work / "sources.jsonl").open("x") as log:
+        with merged.open() as data:
             for row, origin in zip(merged.rows, origins, strict=True):
                 idx = origin["episode_id"]
                 if (row["episode_id"] != idx or row["episode_seed"] != origin["seed"]
                         or row["elapsed_steps"] != origin["steps"] or f"traj_{idx}" not in data):
                     raise ValueError("合并后编号、种子或长度不一致")
-                print(json.dumps(origin), file=log)
+                lineage(merged, row, data[f"traj_{idx}/actions"])
         if first.recorded:
             cfg = first.settings()
             cfg.update(episodes=len(origins), steps=max(r["steps"] for r in origins))
-            (work / "record.json").write_text(json.dumps(dict(cfg=cfg, saved=len(origins)), indent=2))
+            (work / "record.json").write_text(json.dumps(dict(cfg=cfg, saved=len(origins),
+                                                              data_version=1), indent=2))
     return len(origins)
+
+
+def _replayed_qpos(group, cfg):
+    """纯状态回放不一定保留 RGB 归档中的 obs/agent/qpos。"""
+    if "obs/agent/qpos" in group:
+        return group["obs/agent/qpos"][:]
+    joints = group.get("env_states/articulations", {})
+    key = cfg.get("robot_type")
+    if key not in joints and len(joints) == 1:
+        key = next(iter(joints))
+    if key not in joints:
+        raise ValueError("回放缺少可核对的关节轨迹")
+    state = joints[key]
+    return state[:, 13:13+(state.shape[1]-13)//2]
+
+
+def conversion_metrics(before, after, source, target):
+    """不同控制器不逐元素比较命令。按物理时间对齐，报告共同时间内的误差和总时长。"""
+    hz, other = source["control_hz"], target["control_hz"]
+    n, m = len(before["actions"]), len(after["actions"])
+    if not n or not m or not np.isfinite(after["actions"][:]).all():
+        raise ValueError("转换后动作为空或非有限值")
+    result = dict(input_seconds=n/hz, output_seconds=m/other, actors={}, joints={})
+    steps = np.arange(m+1)*hz/other
+    steps = steps[steps <= n]
+
+    def compare(x, y, field, name):
+        if (x.ndim != 2 or not x.shape[1] or len(x) != n+1 or len(y) != m+1
+                or x.shape[1:] != y.shape[1:] or not np.isfinite(x).all() or not np.isfinite(y).all()):
+            raise ValueError(f"{name} 轨迹长度或物理状态错误")
+        _check(x[0], y[0], name+" 初态", 1e-3)
+        expected = np.column_stack([np.interp(steps, np.arange(n+1), v) for v in x.T])
+        norm = 2 if field == "actors" else np.inf
+        result[field][name] = dict(
+            peak=float(np.linalg.norm(expected-y[:len(steps)], ord=norm, axis=1).max()),
+            final=float(np.linalg.norm(x[-1]-y[-1], ord=norm)))
+
+    for kind, field in (("actors", "actors"), ("articulations", "joints")):
+        left = before.get("env_states/"+kind, {})
+        right = after.get("env_states/"+kind, {})
+        if set(left)-set(right):
+            raise ValueError("控制器转换缺失原始场景对象")
+        for name, orig in left.items():
+            qdim = (orig.shape[1]-13)//2
+            part = slice(0, 3) if kind == "actors" else slice(13, 13+qdim)
+            compare(orig[:, part], right[name][:, part], field, name)
+    if not result["joints"]:
+        key = "obs/agent/qpos"
+        if key not in before:
+            raise ValueError("缺少可核对的关节轨迹，不能验证控制器转换")
+        compare(before[key][:], _replayed_qpos(after, target), "joints", "qpos")
+    return result
 
 
 def replay_official(source, cfg, make, out, *, target_control=None, rgb=False):
@@ -338,10 +404,11 @@ def _replay_official(source, cfg, make, out, target_control, rgb):
             raise ValueError("多臂 Dict 动作请使用 StarVLA 回放，官方 CPU 回放只接受扁平动作")
         try:
             ms.configure(env, target)
-            if source.recorded:
+            if original is not None or source.recorded:
                 baseline = dict(cfg)
                 ms.configure(original if original is not None else env, baseline)
-                ms.check_interface(source.recorded, baseline, replay=True)
+                if source.recorded:
+                    ms.check_interface(source.recorded, baseline, replay=True)
             recorded = native_recorder(env, out, "replay", "ManiSkill replay_cpu_sim")
         except BaseException:
             env.close()
@@ -366,22 +433,81 @@ def _replay_official(source, cfg, make, out, target_control, rgb):
     replayed = Trajectories(out)
     if len(replayed.rows) != len(source.rows):
         raise RuntimeError("官方回放输出数量不符")
+    mappings = []
     with source.open() as raw, replayed.open() as new:
         for before, after in zip(source.rows, replayed.rows, strict=True):
             if _seed(before) != _seed(after) or after.get("success") is not True:
                 raise ValueError("官方回放种子或成功判定不符")
             a, b = raw[f"traj_{before['episode_id']}"], new[f"traj_{after['episode_id']}"]
+            origin = lineage(source, before, a["actions"], output_id=after["episode_id"],
+                             control=after["control_mode"], output_actions=b["actions"])
+            mappings.append(origin)
+            if after["control_mode"] != target.get("actual_control", target.get("control")):
+                raise ValueError("官方回放实际控制器不符")
             if not target_control:
                 _check(b["actions"][:], a["actions"][:], "官方回放动作", 0)
                 for name, pose in a.get("env_states/actors", {}).items():
                     _check(b["env_states/actors"][name][-1, :3], pose[-1, :3], name, 1e-3)
+                if "obs/agent/qpos" in a and not a.get("env_states/articulations"):
+                    _check(_replayed_qpos(b, target), a["obs/agent/qpos"][:], "官方回放 qpos", 1e-3)
                 for name, state in a.get("env_states/articulations", {}).items():
                     n = (state.shape[1] - 13) // 2
                     _check(b["env_states/articulations"][name][:, 13:13 + n], state[:, 13:13 + n], name, 1e-3)
-    (out / "record.json").write_text(json.dumps(dict(cfg=target, source=str(source.path),
+            else:
+                origin["conversion"] = conversion_metrics(a, b, baseline, target)
+    write_origins(out, mappings)
+    (out / "record.json").write_text(json.dumps(dict(cfg=target, data_version=1, source=str(source.path),
                                                      source_ids=[source.source_ids[r["episode_id"]]
                                                                  for r in source.rows]), indent=2))
     return target
+
+
+@contextmanager
+def recording_output(out):
+    """录制器关闭并核对清单后再发布原生轨迹。失败保留尝试日志，不暴露部分 HDF5。"""
+    from tempfile import TemporaryDirectory
+
+    from ..data.provenance import lineage, write_origins
+
+    marker = out/".recording"
+    if any((out/k).exists() for k in ("trajectory.h5", "trajectory.json", "record.json", "sources.jsonl")):
+        raise FileExistsError(out)
+    with TemporaryDirectory(prefix=".raw-", dir=out) as tmp:
+        stage = Path(tmp)
+        yield stage
+        info = json.loads((stage/"record.json").read_text())
+        if not info["saved"]:
+            return
+        archive = Trajectories(stage, _staging=True)
+        origins = []
+        with archive.open() as handle:
+            for row in archive.rows:
+                group = handle[f"traj_{row['episode_id']}"]
+                if (row.get("success") is False or ("success" in group and not group["success"][-1])
+                        or not row["elapsed_steps"]):
+                    raise ValueError("原生录制包含失败或空轨迹")
+                check_length(group["actions"], row["elapsed_steps"])
+                item = lineage(archive, row, group["actions"])
+                item.update(path=str(out/"trajectory.h5"), source_path=str(out/"trajectory.h5"))
+                origins.append(item)
+        write_origins(stage, origins)
+        # 多个文件不能一起 rename。异常退出时读取方必须拒绝尚未提交的归档。
+        marker.touch(exist_ok=False)
+        for p in stage.iterdir():
+            if (out/p.name).exists():
+                raise FileExistsError(out/p.name)
+            p.rename(out/p.name)
+        marker.unlink()
+
+
+def check_length(actions, n):
+    if hasattr(actions, "keys"):
+        if not actions:
+            raise ValueError("空动作组")
+        for child in actions.values():
+            check_length(child, n)
+    elif not n or actions.ndim != 2 or len(actions) != n:
+        raise ValueError("动作长度与原始清单不匹配")
 
 
 def native_recorder(env, path, kind="scripted", description="StarVLA"):

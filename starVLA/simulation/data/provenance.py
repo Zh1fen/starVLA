@@ -1,0 +1,117 @@
+"""用原生动作、任务、控制器和种子标识源回合。路径和合并后的编号不参与计算。"""
+from hashlib import sha256
+import json
+
+import numpy as np
+
+
+def action_id(env_id, seed, control, actions):
+    h = sha256()
+
+    def update(item):
+        h.update(json.dumps(item, sort_keys=True, separators=(",", ":")).encode()+b"\0")
+
+    def feed(x):
+        if hasattr(x, "keys"):
+            for key in sorted(x):
+                update(key)
+                feed(x[key])
+            return
+        a = np.ascontiguousarray(x, dtype="<f4")
+        if a.ndim != 2 or not a.size or not np.isfinite(a).all():
+            raise ValueError("来源动作必须是非空有限矩阵")
+        update(a.shape)
+        h.update(a.tobytes())
+
+    update([env_id, seed, control])
+    feed(actions)
+    return h.hexdigest()
+
+
+def load_origins(path, rows):
+    """支持旧合并清单。只读当前归档，永不跟随清单中的外部路径。"""
+    if path.name != "trajectory.h5" or not (path.parent/"sources.jsonl").is_file():
+        return {}
+    items = [json.loads(x) for x in (path.parent/"sources.jsonl").read_text().splitlines()]
+    if len(items) != len(rows):
+        raise ValueError("原始来源清单数量与轨迹不符")
+    result = {}
+    for row, item in zip(rows, items, strict=True):
+        idx = row["episode_id"]
+        if (item.get("episode_id") != idx or item.get("seed") != row["episode_seed"]
+                or item.get("steps") != row["elapsed_steps"]):
+            raise ValueError("来源清单的回合号、种子或长度与轨迹不符")
+        if item.get("version") == 1 and not all(item.get(k) for k in ("source_uid", "action_uid")):
+            raise ValueError("版本 1 的来源清单缺少动作摘要")
+        result[idx] = item
+    return result
+
+
+def lineage(source, row, actions, *, output_id=None, control=None, output_actions=None):
+    """保留最初输入与上一跳。控制器转换改变 action_uid，原始 source_uid 不变。"""
+    idx, seed = row["episode_id"], row["episode_seed"]
+    base = source.origins.get(idx, {})
+    mode = row.get("control_mode", source.recorded.get("actual_control"))
+    uid = action_id(source.env_info["env_id"], seed, mode, actions)
+    if base.get("action_uid", uid) != uid:
+        raise ValueError(f"轨迹 {idx} 的动作已改变，与来源清单不符")
+    original = base.get("source_uid", uid)
+    if output_actions is None:
+        output_uid, steps = uid, row["elapsed_steps"]
+    else:
+        output_uid = action_id(source.env_info["env_id"], seed, control, output_actions)
+        steps = len(output_actions)
+    return dict(version=1, episode_id=idx if output_id is None else output_id,
+                seed=seed, steps=steps, path=str(source.path), episode=idx,
+                source_type=base.get("source_type", source.source_type),
+                source_desc=base.get("source_desc", source.source_desc),
+                source_path=base.get("source_path", base.get("path", str(source.path))),
+                source_episode=base.get("source_episode", base.get("episode", source.source_ids[idx])),
+                source_steps=base.get("source_steps", row["elapsed_steps"]),
+                source_control=base.get("source_control", mode),
+                source_uid=original, action_uid=output_uid)
+
+
+def write_origins(folder, records):
+    ids = {r["source_uid"] for r in records}
+    if len(ids) != len(records):
+        raise ValueError("重复合并同一原始回合或它的派生轨迹")
+    (folder/"sources.jsonl").write_text("".join(json.dumps(r)+"\n" for r in records))
+
+
+def verify_export(root, meta, columns, bounds):
+    """核对导出的扁平动作。多臂原生字典和展平后的摘要分开记录。"""
+    if "data_version" not in meta:
+        return
+    source = meta.get("observation_source")
+    clock = {"online": "online", "replay": "replay", "official_replay": "none"}
+    if (meta["data_version"] != 1 or source not in clock or meta.get("timing_origin") != clock[source]
+            or (source == "official_replay") != (meta.get("observation") == "qpos")):
+        raise ValueError("不支持的示范版本或观测与时序来源不一致")
+    rows = (root/"meta/replay.jsonl").read_text().splitlines()
+    for i, (line, (a, b)) in enumerate(zip(rows, bounds, strict=True)):
+        row = json.loads(line)
+        uid = action_id(meta["env_id"], row["seed"], meta["actual_control"], columns["action"][a:b])
+        if (not row.get("source_uid") or not row.get("action_uid") or row.get("export_uid") != uid
+                or (isinstance(meta["actual_control"], str) and uid != row["action_uid"])):
+            raise ValueError(f"回合 {i} 的动作、控制器或来源摘要不一致")
+        if source == "official_replay":
+            continue
+        control = np.arange(b-a)*(meta["physics_hz"]//meta["control_hz"])
+        capture = columns["observation.camera_tick"][a:b].reshape(-1)
+        frame = columns["observation.frame_id"][a:b].reshape(-1)
+        state = capture if meta["alignment"] == "aligned" else control
+        timing = columns["timing"][a:b]
+        if (not np.array_equal(columns["control_tick"][a:b].reshape(-1), control)
+                or not np.array_equal(columns["observation.state_tick"][a:b].reshape(-1), state)
+                or capture[0] < 0 or np.any(capture > control) or np.any(np.diff(capture) < 0)
+                or frame[0] < 0 or np.any(np.diff(frame) < 0)
+                or np.any((np.diff(frame) == 0) != (np.diff(capture) == 0))
+                or not np.isfinite(timing).all() or np.any(np.diff(timing, axis=1) < 0)):
+            raise ValueError(f"回合 {i} 的相机、控制或本体时间不一致")
+
+
+def dataset_meta(cfg, source):
+    return dict(cfg, data_version=1, observation_source=source,
+                timing_origin={"online": "online", "replay": "replay",
+                               "official_replay": "none"}[source])

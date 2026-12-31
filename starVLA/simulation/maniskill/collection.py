@@ -2,16 +2,19 @@
 import json
 from contextlib import ExitStack, closing
 from functools import partial
+from time import monotonic
 
 import numpy as np
 
 from .. import maniskill as ms, recorder
 from ..evaluator import run_episode, video
+from ..data.provenance import action_id, dataset_meta, lineage
 from ..policy import load_policy
 from ..renderer import Camera
 from ..scheduling import ActionSpec, Scheduler
+from .export import convert_official  # noqa: F401
 from .rendering import Replica
-from .trajectory import native_recorder, verify
+from .trajectory import native_recorder, recording_output, verify
 
 
 def record_solutions(cfg, make, out):
@@ -28,20 +31,35 @@ def record_solutions(cfg, make, out):
         limit = cfg.get("attempts", max(20, 10 * count))
         if limit < count:
             raise ValueError("尝试次数必须覆盖请求的轨迹数")
-        rec = native_recorder(env, out, getattr(solver, "source_type", "scripted"), cfg["policy"])
+        stage = stack.enter_context(recording_output(out))
+        source_type = getattr(solver, "source_type", "scripted")
+        rec = native_recorder(env, stage, source_type, cfg["policy"])
         owner.pop_all()  # RecordEpisode.close 会关闭底层环境。
         stack.callback(rec.close)
         (out / "config.json").write_text(json.dumps(cfg, indent=2))
         log = stack.enter_context((out / "attempts.jsonl").open("x"))
         stopped = False
         successes, seed = 0, cfg["seed"]
-        for _ in range(limit):
-            row = solver(rec, seed)
+        for attempt in range(limit):
+            started = monotonic()
+            common = dict(attempt=attempt, seed=seed, source_type=source_type)
+            try:
+                row = solver(rec, seed)
+            except BaseException as exc:
+                failure = dict(common, status="error", ok=False, error=type(exc).__name__,
+                               wall_seconds=monotonic()-started)
+                print(json.dumps(failure), file=log, flush=True)
+                raise
+            common.update(wall_seconds=monotonic()-started)
             if row is None:
+                print(json.dumps(dict(common, status="quota_skip", ok=False, steps=0)), file=log, flush=True)
                 seed += 1
                 continue
-            row = dict(row, seed=seed, steps=int(env.elapsed_steps.item()))
+            row = dict(row, **common, steps=int(env.elapsed_steps.item()))
             ok = row["ok"] = bool(row["ok"] and row["steps"] and env.evaluate()["success"].item())
+            row["status"] = ("success" if ok else "restart" if row.get("restart") else
+                             "cancel" if row.get("stop") else "planning_failed" if row.get("error") ==
+                             "planning failed" else "execution_failed")
             if ok:
                 ms.check_base(env, cfg)
             rec.flush_trajectory(save=ok)
@@ -56,7 +74,8 @@ def record_solutions(cfg, make, out):
             if not row.get("restart"):
                 seed += 1
         metadata = solver.metadata() if hasattr(solver, "metadata") else {}
-        (out / "record.json").write_text(json.dumps(dict(cfg=cfg, saved=successes, **metadata), indent=2))
+        (stage/"record.json").write_text(json.dumps(dict(cfg=cfg, saved=successes, data_version=1,
+                                                        **metadata), indent=2))
         if successes < count and not (stopped and cfg["policy"] == "teleop"):
             raise RuntimeError(f"采集提前结束，完成 {successes}/{count}，检查 attempts.jsonl")
         return successes
@@ -124,15 +143,17 @@ def run_series(cfg, make, out, *, source=None, record=False, dataset=None, check
                 (out/"config.json").write_text(json.dumps(
                     dict(cfg, checkpoint=checkpoint, dataset=dataset, replay=source.path if source else None),
                     default=str, indent=2))
+                add = stack.enter_context(recorder.dataset_writer(
+                    dataset, dataset_meta(cfg, "replay" if source else "online")))
                 if not source and (record or dataset is not None):
-                    # 关闭录制器时由 RecordEpisode 关闭底层环境。
+                    # 关闭录制器时由 RecordEpisode 关闭底层环境。原生轨迹先于数据集完成校验。
+                    stage = stack.enter_context(recording_output(out))
                     kind = "policy" if checkpoint else "scripted"
                     desc = f"{cfg.get('model_name', 'ACT')} {checkpoint}" if checkpoint else f"{cfg['policy']} action replay"
-                    recording = native_recorder(env, out, kind=kind, description=desc)
+                    recording = native_recorder(env, stage, kind=kind, description=desc)
                     owner.pop_all()
                     stack.callback(recording.close)
                 camera = stack.enter_context(closing(Camera(partial(Replica, make), cfg)))
-                add = stack.enter_context(recorder.dataset_writer(dataset, cfg))
             if recording or source:
                 ms.check_base(env, cfg)
                 initial = env.get_state().cpu().numpy().copy()
@@ -140,7 +161,10 @@ def run_series(cfg, make, out, *, source=None, record=False, dataset=None, check
                                                warmup=policy is not None, scheduler_factory=scheduler_factory)
             if source:
                 index = row["episode_id"]
-                stats.update(replay_episode=index, source_episode=source.source_ids[index],
+                origin = lineage(source, row, raw[f"traj_{index}/actions"] if source.native else ep.actions)
+                stats.update(replay_episode=index, source_episode=origin["source_episode"],
+                             source_type=origin["source_type"], source_uid=origin["source_uid"],
+                             action_uid=origin["action_uid"], source_path=origin["source_path"],
                              **ep.check(env, frames, settings))
                 stats["replay_success"] = (bool(stats["success"]) and not stats["dropped"]
                                            and not stats.get("arm_rejections"))
@@ -155,61 +179,20 @@ def run_series(cfg, make, out, *, source=None, record=False, dataset=None, check
                     stats.update(verify(env, seed, initial, frames, settings, recording=recording))
                     recording.flush_trajectory(save=stats["replay_success"])
                     if stats["replay_success"]:
-                        np.savez(out / f"episode_{i:04d}.npz", seed=seed, initial=initial,
-                                 actions=np.stack([a for _, a in frames]), settings=json.dumps(settings))
+                        commands = np.stack([a for _, a in frames])
+                        uid = action_id(cfg["env_id"], seed, cfg["actual_control"], commands)
+                        stats.update(source_uid=uid, action_uid=uid, source_episode=sum(
+                            item["replay_success"] for item in results), source_type=kind, online_episode=i)
+                        np.savez(stage / f"episode_{i:04d}.npz", seed=seed, initial=initial,
+                                 actions=commands, settings=json.dumps(settings))
             if add and stats.get("replay_success"):
                 stats["episode_index"] = add(frames, trace, stats)
             _report(out, cfg, results, stats, trace, frames)
         if recording:
             count = sum(item["replay_success"] for item in results)
-            (out / "record.json").write_text(json.dumps(dict(cfg=cfg, saved=count), indent=2))
+            (stage/"record.json").write_text(json.dumps(dict(cfg=cfg, saved=count, data_version=1), indent=2))
             if not count:
                 raise RuntimeError("没有成功且可复现的轨迹，详见 results.json")
-
-
-def convert_official(path, cfg, source):
-    """官方转换器提取原生 RGB 和 qpos，保留原始传感器命名和存储顺序。"""
-    import pyarrow.parquet as pq
-    from mani_skill.trajectory import convert_to_lerobot as converter
-
-    # 官方脚本按 HDF5 键顺序遍历，traj_10 排在 traj_2 前。记录显式映射，避免错配种子。
-    with recorder.output_dataset(path) as work, source.open() as h5:
-        episodes = {row["episode_id"]: row for row in source.rows}
-        order = [int(s[5:]) for s in h5 if s.startswith("traj_")]
-        if not order or sorted(order) != list(range(len(episodes))):
-            raise ValueError("原生回放没有完整的连续回合")
-        sample = h5["traj_0"]
-        cameras = converter.detect_rgb_cameras(sample["obs"])
-        if not cameras or "obs/agent/qpos" not in sample or "actions" not in sample:
-            raise ValueError("官方格式需要单臂 RGB、qpos 和连续动作，请选 StarVLA 格式")
-        if set(cameras) != set(cfg["cameras"].values()):
-            raise ValueError("官方格式保留所有原始相机，不支持仅导出部分视角")
-        converter.main(converter.Args(traj_path=str(source.path), output_dir=str(work),
-                                       task_name=cfg["instruction"], fps=cfg["control_hz"],
-                                       image_size=str(cfg["size"]), robot_type=cfg["robot_type"]))
-        info = json.loads((work / "meta/info.json").read_text())
-        if info["total_episodes"] != len(order):
-            raise ValueError("导出回合数不一致")
-        # 训练仍记录完整环境接口，策略输入只取关节，别名按真实传感器名映射。
-        spec = dict(cfg, observation="qpos", camera_hz=cfg["control_hz"], alignment="latest",
-                    dataset_format="maniskill", native_cameras=cameras)
-        (work / "meta/starvla.json").write_text(json.dumps(spec, indent=2))
-        rows = []
-        for file in sorted((work / "data").rglob("*.parquet")):
-            table = pq.read_table(file, columns=["episode_index", "action", "observation.state"])
-            for group in np.split(np.arange(len(table)), np.flatnonzero(np.diff(table["episode_index"])) + 1):
-                i = int(table["episode_index"][int(group[0])].as_py())
-                j = order[i]
-                g = h5[f"traj_{j}"]
-                record = table.slice(int(group[0]), len(group))
-                np.testing.assert_array_equal(np.array(record["action"].to_pylist(), np.float32), g["actions"][:])
-                np.testing.assert_array_equal(np.array(record["observation.state"].to_pylist(), np.float32),
-                                              g["obs/agent/qpos"][:-1])
-                rows.append(dict(episode=i, replay_episode=j, source_episode=source.source_ids[j],
-                                 seed=episodes[j]["episode_seed"], steps=len(group), verified=True))
-        if len(rows) != len(order) or info["total_frames"] != sum(row["steps"] for row in rows):
-            raise ValueError("导出的数据行与实际回放不符")
-        (work / "meta/replay.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
 
 
 def select_checkpoint(root, out, cfg, make, *, scheduler_factory=Scheduler):
