@@ -71,6 +71,9 @@ def main():
     cfg.output_dir, cfg.run_id = str(args.output), args.output.name
     t, d = cfg.trainer, cfg.datasets.vla_data
     t.stop_after_steps, t.is_resume = args.stop_after, args.resume
+    if cfg.framework.name == "DiffusionPolicy":
+        # 评估时单独的固定噪声流用于候选间比较，验证频率不影响训练采样。
+        t.validation_seed = int(t.get("validation_seed", cfg.seed))
     try:
         select_actions(d, space=args.action_space, representation=args.action_representation, legacy_tcp=args.legacy_tcp)
     except ValueError as exc:
@@ -86,8 +89,9 @@ def main():
     ):
         if value is not None:
             target[key] = value
-    if min(t.max_train_steps, d.per_device_batch_size, t.eval_interval, t.save_interval, t.learning_rate.base) <= 0:
-        parser.error("训练轮次、验证/保存间隔、学习率和批量必须为正")
+    if (min(t.max_train_steps, d.per_device_batch_size, t.eval_interval, t.save_interval) <= 0
+            or not np.isfinite(t.learning_rate.base) or t.learning_rate.base <= 0 or d.workers < 0):
+        parser.error("训练步数、间隔、学习率和批量须为正，加载进程数不能为负")
     t.num_warmup_steps = min(t.num_warmup_steps, t.max_train_steps//10)
     os.environ["WANDB_MODE"] = "disabled"
     acc = build_accelerator(cfg)
@@ -117,9 +121,12 @@ def main():
             net = self.accelerator.unwrap_model(self.model)
             net.eval()
             error, count = 0., 0
+            sampling = {}
+            if cfg.framework.name == "DiffusionPolicy":
+                sampling["generator"] = torch.Generator(device=self.accelerator.device).manual_seed(t.validation_seed)
             try:
                 for examples in validation:
-                    pred = net.predict_action(examples)["normalized_actions"]
+                    pred = net.predict_action(examples, **sampling)["normalized_actions"]
                     targets = np.stack([x["action"] for x in examples])
                     error += float(np.abs(pred-targets).sum())
                     count += targets.size
@@ -131,6 +138,8 @@ def main():
             metrics["val_l1"] = score
             info = args.output/"best_loss.json"
             record = dict(step=self.completed_steps, val_l1=score)
+            if sampling:
+                record["validation_seed"] = t.validation_seed
             with (args.output/"validation.jsonl").open("a") as out:
                 print(json.dumps(record), file=out)
             if not info.exists() or score < json.loads(info.read_text())["val_l1"]:
