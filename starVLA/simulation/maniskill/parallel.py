@@ -24,7 +24,7 @@ def partitions(seed, episodes, workers):
 def _record(cfg, make, directory):
     # spawn 的新解释器没有父进程的 PhysX、CUDA、Vulkan 或 HDF5 状态。
     directory.mkdir(parents=True, exist_ok=False)
-    run_series(cfg, make, directory, record=True)
+    run_series(cfg, make, directory, record=True, partition=True)
 
 
 def gather(directories, groups):
@@ -36,7 +36,16 @@ def gather(directories, groups):
         episodes = report["episodes"]
         if [r["seed"] for r in episodes] != list(range(first, first+count)):
             raise ValueError(f"并行录制进程 {worker} 的重置种子或数量与分配不符")
-        archive = Trajectories(directory)
+        if any(type(r.get("replay_success")) is not bool for r in episodes):
+            raise ValueError(f"并行录制进程 {worker} 缺少回放结果")
+        verified = sum(r["replay_success"] for r in episodes)
+        if (report.get("completed", count) != count or report.get("requested", count) != count
+                or report.get("verified", verified) != verified):
+            raise ValueError(f"并行录制进程 {worker} 的结果统计不一致")
+        if not verified and any((directory/k).exists() for k in (
+                "trajectory.h5", "trajectory.json", "record.json", "sources.jsonl", ".recording")):
+            raise ValueError(f"并行录制进程 {worker} 零成功却存在归档或未完成标记")
+        archive = Trajectories(directory) if verified else None
         local = 0
         for index, row in enumerate(episodes):
             row.update(worker=worker, worker_episode=index, trial=len(trials), merged_episode=None)
@@ -48,7 +57,7 @@ def gather(directories, groups):
                 saved += 1
                 local += 1
             trials.append(row)
-        if local != len(archive.rows):
+        if archive is not None and local != len(archive.rows):
             raise ValueError(f"并行录制进程 {worker} 的保存数量不一致")
     return trials, saved
 
@@ -68,10 +77,14 @@ def parallel_record(cfg, make, out):
             job.result()
     trials, saved = gather(directories, groups)
     # 所有进程结束、编号和来源核对通过才发布可供 --replay 使用的合并归档。
-    merge_native(directories, out/"merged")
+    if saved:
+        valid = sorted({row["worker"] for row in trials if row["replay_success"]})
+        merge_native([directories[i] for i in valid], out/"merged", allow_single=True)
     elapsed = monotonic()-start
     result = dict(episodes=trials, requested=cfg["episodes"], completed=len(trials),
                   successes=sum(x["success"] is True for x in trials), verified=saved,
                   parallel=workers, wall_seconds=elapsed, verified_per_second=saved/elapsed)
     (out/"results.json").write_text(json.dumps(result, indent=2))
+    if not saved:
+        raise RuntimeError("没有成功且可复现的轨迹，详见 results.json")
     print(f"已合并 {saved}/{len(trials)} 条可重放示范到 {out/'merged'}，用时 {elapsed:.2f} 秒")

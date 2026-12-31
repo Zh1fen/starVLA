@@ -10,12 +10,24 @@ from .. import maniskill as ms, recorder
 from ..evaluator import run_episode, video
 from ..data.provenance import action_id, dataset_meta, lineage
 from ..policy import load_policy
+from ..policy.checkpoint import checkpoint_candidates
 from ..settings import mark_sources
 from ..renderer import Camera
 from ..scheduling import ActionSpec, Scheduler
 from .export import convert_official  # noqa: F401
 from .rendering import Replica
 from .trajectory import native_recorder, recording_output, verify
+
+
+def _source_type(controller, cfg, checkpoint=None):
+    """内置解法有明确来源，插件可声明来源，未声明时不推测操作者或模型。"""
+    if checkpoint is not None:
+        return "policy"
+    default = "scripted" if cfg["policy"] in ("pick", "push", "table", "feedback") else "plugin"
+    kind = getattr(controller, "source_type", default)
+    if not isinstance(kind, str) or not kind.strip():
+        raise ValueError("示范来源 source_type 必须是非空字符串")
+    return kind
 
 
 def record_solutions(cfg, make, out):
@@ -35,7 +47,7 @@ def record_solutions(cfg, make, out):
         if limit < count:
             raise ValueError("尝试次数必须覆盖请求的轨迹数")
         stage = stack.enter_context(recording_output(out))
-        source_type = getattr(solver, "source_type", "scripted")
+        source_type = _source_type(solver, cfg)
         rec = native_recorder(env, stage, source_type, cfg["policy"])
         owner.pop_all()  # RecordEpisode.close 会关闭底层环境。
         stack.callback(rec.close)
@@ -108,7 +120,7 @@ def _checked_spec(controller, cfg, scheduler_factory):
 
 
 def run_series(cfg, make, out, *, source=None, record=False, dataset=None, checkpoint=None,
-               scheduler_factory=Scheduler):
+               scheduler_factory=Scheduler, partition=False):
     """评测、在线采集和离线回放共用同一时钟及渲染器。HDF5 写入不占用实时控制周期。"""
     results = []
     with ExitStack() as stack:
@@ -151,12 +163,14 @@ def run_series(cfg, make, out, *, source=None, record=False, dataset=None, check
                 if not source and (record or dataset is not None):
                     # 关闭录制器时由 RecordEpisode 关闭底层环境。原生轨迹先于数据集完成校验。
                     stage = stack.enter_context(recording_output(out))
-                    kind = "policy" if checkpoint else "scripted"
+                    kind = _source_type(controller, cfg, checkpoint)
                     desc = f"{cfg.get('model_name', 'ACT')} {checkpoint}" if checkpoint else f"{cfg['policy']} action replay"
                     recording = native_recorder(env, stage, kind=kind, description=desc)
                     owner.pop_all()
                     stack.callback(recording.close)
                 camera = stack.enter_context(closing(Camera(partial(Replica, make), cfg)))
+            if recording and _source_type(controller, cfg, checkpoint) != kind:
+                raise ValueError("同一原生录制内的示范来源发生变化")
             if recording or source:
                 ms.check_base(env, cfg)
                 initial = env.get_state().cpu().numpy().copy()
@@ -187,38 +201,27 @@ def run_series(cfg, make, out, *, source=None, record=False, dataset=None, check
                         stats.update(source_uid=uid, action_uid=uid, source_episode=sum(
                             item["replay_success"] for item in results), source_type=kind, online_episode=i)
                         np.savez(stage / f"episode_{i:04d}.npz", seed=seed, initial=initial,
-                                 actions=commands, settings=json.dumps(settings))
+                                 actions=commands, settings=json.dumps(settings), source_type=kind,
+                                 source_uid=uid, source_episode=stats["source_episode"])
             if add and stats.get("replay_success"):
                 stats["episode_index"] = add(frames, trace, stats)
             _report(out, cfg, results, stats, trace, frames)
         if recording:
             count = sum(item["replay_success"] for item in results)
             (stage/"record.json").write_text(json.dumps(dict(cfg=cfg, saved=count, data_version=1), indent=2))
-            if not count:
+            # 分区内零成功仍是有效的尝试记录，整批是否为空由父进程判断。
+            if not count and not partition:
                 raise RuntimeError("没有成功且可复现的轨迹，详见 results.json")
 
 
 def select_checkpoint(root, out, cfg, make, *, scheduler_factory=Scheduler):
     """同一组场景比较已完整保存的检查点，成功率相同优先留出集误差更低者。"""
 
-    scores = {}
-    for line in (root/"validation.jsonl").read_text().splitlines():
-        row = json.loads(line)
-        scores[row["step"]] = row["val_l1"]
-    candidates = {}
-    for marker in (root/"checkpoints").glob("steps_*_state/complete.json"):
-        record = json.loads(marker.read_text())
-        candidates[record["step"]] = marker.parent.parent/record["model"]
-    if (root/"best_loss.json").exists():
-        best = json.loads((root/"best_loss.json").read_text())
-        candidates[best["step"]] = root/"best_loss.pt"
-    if not candidates:
-        raise FileNotFoundError(f"未找到完整权重 {root}")
+    scores, candidates = checkpoint_candidates(root)
     results = []
     with ExitStack() as stack:
         env = stack.enter_context(closing(make(cfg)))
         ms.configure(env, cfg)
-        (out/"config.json").write_text(json.dumps(cfg, indent=2))
         camera = None
         for step, checkpoint in sorted(candidates.items()):
             # 每个候选单独保存权重路径和加载时恢复的 IK 保护版本。
@@ -227,7 +230,11 @@ def select_checkpoint(root, out, cfg, make, *, scheduler_factory=Scheduler):
             policy = load_policy(checkpoint, settings)
             _checked_spec(policy, settings, scheduler_factory)
             if camera is None:
-                camera = stack.enter_context(closing(Camera(partial(Replica, make), cfg)))
+                # 顶层记录实际解析出的策略和时钟，具体文件只属于各候选。
+                summary = {k: v for k, v in settings.items() if k != "checkpoint"}
+                mark_sources(summary, "cli", "select_from")
+                (out/"config.json").write_text(json.dumps(summary, indent=2))
+                camera = stack.enter_context(closing(Camera(partial(Replica, make), summary)))
             sub = out/f"step_{step}"
             sub.mkdir()
             (sub/"config.json").write_text(json.dumps(settings, indent=2))

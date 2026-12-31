@@ -144,3 +144,94 @@ def test_parallel_gather_keeps_failed_trials_and_checks_archive(tmp_path, monkey
     archive.origins[0]["source_uid"] = "unrelated"
     with pytest.raises(ValueError, match="来源"):
         parallel.gather([tmp_path], [(13, 2)])
+
+
+def test_parallel_empty_partition_is_not_a_worker_error(tmp_path, monkeypatch):
+    from starVLA.simulation.maniskill import parallel
+
+    dirs = [tmp_path/"empty", tmp_path/"ok"]
+    for i, d in enumerate(dirs):
+        d.mkdir()
+        row = dict(seed=13+i, success=bool(i), replay_success=bool(i), source_uid="ok" if i else None)
+        (d/"results.json").write_text(json.dumps(dict(episodes=[row], completed=1, requested=1, verified=i)))
+    archive = SimpleNamespace(rows=[dict(episode_seed=14, episode_id=0)], origins={0: dict(source_uid="ok")})
+    def read_archive(path):
+        assert path == dirs[1], "零成功分区不应要求存在 HDF5"
+        return archive
+    monkeypatch.setattr(parallel, "Trajectories", read_archive)
+    trials, saved = parallel.gather(dirs, [(13, 1), (14, 1)])
+    assert saved == 1 and [t["merged_episode"] for t in trials] == [None, 0]
+    assert parallel.gather(dirs[:1], [(13, 1)])[1] == 0
+    (dirs[0]/"trajectory.h5").touch()
+    with pytest.raises(ValueError, match="零成功"):
+        parallel.gather(dirs[:1], [(13, 1)])
+
+
+def test_checkpoint_reset_and_policy_sources():
+    for arg in ["--select-from", "--checkpoint"]:
+        cfg = prepare([arg, "model"], {"policy": "feedback", "reset_options": {"custom": 3}})
+        assert cfg["policy"] == "checkpoint"
+        assert cfg["reset_options"] == {"custom": 3, "reconfigure": True}
+        assert cfg["config_sources"]["reset_options"] == "evaluation"
+    with pytest.raises(SystemExit):
+        prepare(["--select-from", "model"], {"reset_options": {"reconfigure": False}})
+    assert prepare(["--checkpoint", "model"], {"reset_options": {"reconfigure": False}})["reset_options"] == {
+        "reconfigure": False}
+
+
+def test_solver_yaml_does_not_silently_replace_clock():
+    for option in [dict(mode="realtime_async"), dict(delay_ms=70), dict(refresh=4)]:
+        with pytest.raises(SystemExit):
+            prepare(["--record", "--policy", "feedback"], option)
+    cfg = prepare(["--record", "--policy", "feedback", "--mode", "step"], dict(mode="realtime_async"))
+    assert cfg["config_overrides"]["mode"] == dict(value="realtime_async", source="yaml")
+
+
+def test_solver_seed_budget_and_source_declaration():
+    from starVLA.simulation.maniskill.collection import _source_type
+
+    with pytest.raises(SystemExit):
+        prepare(["--record", "--policy", "feedback", "--per-cell", "1", "--attempts", "15"], {})
+    with pytest.raises(SystemExit):
+        prepare(["--record", "--policy", "feedback", "--attempts", "2", "--seed", str(2**32-1)], {})
+    plugin = {"policy": "external"}
+    assert _source_type(SimpleNamespace(), plugin) == "plugin"
+    assert _source_type(SimpleNamespace(source_type="policy"), plugin) == "policy"
+    assert _source_type(SimpleNamespace(), dict(policy="push")) == "scripted"
+    with pytest.raises(ValueError, match="source_type"):
+        _source_type(SimpleNamespace(source_type=" "), plugin)
+
+
+def test_select_binds_actual_policy_and_isolates_seeds(tmp_path, monkeypatch):
+    from starVLA.simulation.maniskill import collection
+    from starVLA.simulation.scheduling import ActionSpec
+
+    root, out = tmp_path/"run", tmp_path/"select"
+    root.mkdir()
+    out.mkdir()
+    cfg = prepare(["--select-from", str(root), "--seed", "51", "--episodes", "2",
+                   "--mode", "step", "--no-video"], {})
+    cfg["action_names"] = ["a", "b"]
+    (root/"validation.jsonl").write_text('{"step":2,"val_l1":0.1,"model":"best_loss_step_2.pt"}')
+    (root/"best_loss_step_2.pt").touch()
+    seen = []
+
+    def load(path, config):
+        config.update(policy="diffusion_checkpoint", model_name="DiffusionPolicy")
+        return SimpleNamespace(action_spec=ActionSpec(24, 50, 2))
+
+    def remember(seed, options):
+        seen.append((seed, options["reconfigure"]))
+
+    monkeypatch.setattr(collection, "load_policy", load)
+    monkeypatch.setattr(collection.ms, "configure", lambda *_: None)
+    monkeypatch.setattr(collection.ms, "Environment", lambda *_: SimpleNamespace(reset=remember))
+    monkeypatch.setattr(collection, "Camera", lambda *_: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(collection, "run_episode", lambda *a, **kw: ({"success": True}, {}, []))
+    collection.select_checkpoint(root, out, cfg, lambda _: SimpleNamespace(close=lambda: None))
+    top = json.loads((out/"config.json").read_text())
+    child = json.loads((out/"step_2/config.json").read_text())
+    assert top["policy"] == child["policy"] == "diffusion_checkpoint"
+    assert top["model_name"] == "DiffusionPolicy" and top["config_sources"]["select_from"] == "cli"
+    assert "checkpoint" not in top and child["checkpoint"].endswith("best_loss_step_2.pt")
+    assert seen == [(51, True), (52, True)]

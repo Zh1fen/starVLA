@@ -67,6 +67,7 @@ def test_external_record_and_fresh_process_replay(plugin, tmp_path):
     assert [r["source"] for r in online_trace["control"]] == [0, 0, 2]
     assert [r["action_index"] for r in online_trace["control"]] == [0, 0, 0]
     assert online_trace["stats"]["scheduler"] == "LabScheduler"
+    assert online_trace["stats"]["source_type"] == Trajectories(online).source_type == "plugin"
     assert "scheduler" not in Trajectories(online).settings()
     for settings in (json.loads((online/"config.json").read_text()), Trajectories(online).recorded,
                      json.loads((tmp_path/"online_dataset/meta/starvla.json").read_text())):

@@ -3,7 +3,7 @@ import json
 
 import numpy as np
 
-from ..data.provenance import dataset_meta, lineage
+from ..data.provenance import dataset_meta, lineage, origin_digest
 from ..recorder import output_dataset
 
 
@@ -86,6 +86,7 @@ def convert_official(path, cfg, source):
             origins.append(dict(episode=i, replay_episode=j, verified=True, export_uid=origin["action_uid"], **{
                 k: origin[k] for k in ("steps", "seed", "source_episode", "source_uid", "source_type",
                                        "source_path", "action_uid")}))
+            origins[-1]["origin_digest"] = origin_digest(origins[-1])
             table = converter.process_episode(dict(actions=raw, robot_state=state[:-1]), i, True, fps,
                                               task_name=task)
             table["index"] = range(cursor, cursor+n)

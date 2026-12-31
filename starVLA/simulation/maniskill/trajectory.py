@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from .. import maniskill as ms
-from ..data.provenance import lineage, load_origins, write_origins
+from ..data.provenance import action_id, lineage, load_origins, write_origins
 from ..settings import mark_sources
 
 
@@ -123,7 +123,7 @@ class Trajectories:
         if path.suffix == ".json":
             path = path.with_suffix(".h5")
         self.path = path
-        if path.name == "trajectory.h5" and (path.parent/".recording").exists():
+        if (path.name == "trajectory.h5" or path.suffix == ".npz") and (path.parent/".recording").exists():
             raise ValueError("原生录制尚未提交，请检查采集日志")
         self.native = path.suffix in (".h5", ".hdf5")
         self.recorded = {}
@@ -150,8 +150,21 @@ class Trajectories:
         elif path.suffix == ".npz":
             with np.load(path, allow_pickle=False) as item:
                 self.recorded = json.loads(str(item["settings"]))
-                rows = [dict(episode_id=0, episode_seed=int(item["seed"]), elapsed_steps=len(item["actions"]))]
-                self.env_info = dict(env_id=self.recorded["env_id"])
+                env_id = self.recorded["env_id"]
+                seed, actions = item["seed"].item(), item["actions"]
+                rows = [dict(episode_id=0, episode_seed=seed, elapsed_steps=len(actions))]
+                self.env_info = dict(env_id=env_id)
+                self.source_type, self.source_desc = "legacy_npz", "StarVLA NPZ"
+                provenance = {"source_type", "source_episode", "source_uid"}
+                if provenance.intersection(item.files):
+                    if not provenance.issubset(item.files):
+                        raise ValueError("NPZ 来源字段不完整")
+                    kind = item["source_type"].item()
+                    uid = action_id(env_id, seed, self.recorded.get("actual_control"), actions)
+                    if not isinstance(kind, str) or not kind.strip() or item["source_uid"].item() != uid:
+                        raise ValueError("NPZ 来源与原始动作不符")
+                    self.source_type = kind
+                    source_ids = [item["source_episode"].item()]
         else:
             raise ValueError("回放需要 ManiSkill .h5 + .json、采集目录或历史 .npz")
         if start < 0 or start >= len(rows) or (count is not None and (count < 1 or start + count > len(rows))):
@@ -180,7 +193,7 @@ class Trajectories:
                     "inference_hz", "action_hz", "timing_sources", "action_spec", "scheduler",
                     "operation", "config_sources", "model_name", "observation_source", "timing_origin",
                     "config_file", "config_overrides", "runtime_versions", "parallel", "select_from", "data_version",
-                    "sampling_seed"):
+                    "sampling_seed", "origin_digest"):
             cfg.pop(key, None)
         if self.native and not self.recorded:
             kwargs = dict(self.env_info.get("env_kwargs") or {})
@@ -242,7 +255,7 @@ class Trajectories:
                        states=group.get("env_states"), qpos=group.get("obs/agent/qpos"))
 
 
-def merge_native(paths, out):
+def merge_native(paths, out, *, allow_single=False):
     """在官方合并器写入前校验接口；合并后用新编号索引每条原始记录。"""
     from mani_skill.trajectory.merge_trajectory import merge_trajectories
 
@@ -250,7 +263,7 @@ def merge_native(paths, out):
 
     archives = [Trajectories(p) for p in paths]
     inputs = [a.path for a in archives]
-    if len(inputs) < 2 or any(p.suffix != ".h5" for p in inputs):
+    if len(inputs) < (1 if allow_single else 2) or any(p.suffix != ".h5" for p in inputs):
         raise ValueError("合并需要至少两组 .h5 + .json 文件")
     if len({(p.stat().st_dev, p.stat().st_ino) for p in inputs}) != len(inputs):
         raise ValueError("不能重复合并同一份轨迹")
@@ -470,8 +483,6 @@ def _replay_official(source, cfg, make, out, target_control, rgb):
 def recording_output(out):
     """录制器关闭并核对清单后再发布原生轨迹。失败保留尝试日志，不暴露部分 HDF5。"""
     from tempfile import TemporaryDirectory
-
-    from ..data.provenance import lineage, write_origins
 
     marker = out/".recording"
     if any((out/k).exists() for k in ("trajectory.h5", "trajectory.json", "record.json", "sources.jsonl")):

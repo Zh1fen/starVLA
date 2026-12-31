@@ -56,6 +56,14 @@ def check_trace(frames, trace, cfg):
         if (step["state_tick"] != obs["state_tick"] or obs["state_tick"] != (previous if aligned else i*stride)
                 or not np.array_equal(obs["state"], obs["camera_state" if aligned else "current_state"])):
             raise ValueError(f"第 {i} 步本体状态与对齐配置不符")
+        if i:
+            last = frames[i-1][0]
+            same = last["frame_id"] == obs["frame_id"]
+            if (obs["frame_id"] < last["frame_id"] or same != (obs["tick"] == last["tick"])
+                    or obs["captured"] < last["captured"] or obs["available"] < last["available"]
+                    or step["observed"] < trace["control"][i-1]["end"]
+                    or (same and not np.array_equal(obs["camera_state"], last["camera_state"]))):
+                raise ValueError(f"第 {i} 步相机回退、同帧状态改变或控制时序重叠")
         times = [obs["captured"], obs["available"], step["observed"], step["issued"], step["applied"], step["end"]]
         if not np.isfinite(times).all() or np.any(np.diff(times) < 0):
             raise ValueError(f"第 {i} 步相机、观测或执行时序不合法")
@@ -131,11 +139,12 @@ def dataset_writer(path, cfg):
                 def add(frames, trace, stats):
                     index = ds.num_episodes
                     save_episode(ds, frames, cfg["instruction"], trace, cfg)
-                    from .data.provenance import action_id
+                    from .data.provenance import action_id, origin_digest
                     row = dict(episode=index, verified=True, **stats)
                     if "data_version" in cfg:
                         row["export_uid"] = action_id(cfg["env_id"], stats["seed"], cfg["actual_control"],
                                                       np.stack([u for _, u in frames]))
+                        row["origin_digest"] = origin_digest(row)
                     print(json.dumps(row), file=log, flush=True)
                     return index
 

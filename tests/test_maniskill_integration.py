@@ -892,8 +892,8 @@ def test_single_action_rejected_before_recording(tmp_path, monkeypatch, origin):
     out = tmp_path/"out"
     out.mkdir()
     if origin == "select":
-        (tmp_path/"validation.jsonl").write_text('{"step": 1, "val_l1": 0.1}')
-        (tmp_path/"best_loss.json").write_text('{"step": 1}')
+        (tmp_path/"validation.jsonl").write_text('{"step": 1, "val_l1": 0.1, "model": "best_loss_step_1.pt"}')
+        (tmp_path/"best_loss_step_1.pt").touch()
         with pytest.raises(ValueError, match="horizon=1"):
             collection.select_checkpoint(tmp_path, out, cfg, lambda cfg: env)
         assert not (out/"step_1").exists()

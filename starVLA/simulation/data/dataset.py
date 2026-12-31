@@ -285,9 +285,18 @@ class Demonstrations:
             for field in ("observation.current_state", "controller.target", "observation.gripper_width"):
                 if field not in fields and field in data.meta.features:
                     fields.append(field)
-        if "data_version" in simulation and simulation.get("observation") != "qpos":
-            fields.extend(["observation.frame_id", "control_tick", "observation.camera_tick",
-                           "observation.state_tick", "timing"])
+        if "data_version" not in simulation:
+            if "control_tick" in data.meta.features or "observation.frame_id" in data.meta.features:
+                raise ValueError("含控制步或帧号的示范缺少 data_version，请重新导出")
+            import warnings
+            warnings.warn("旧版示范没有 data_version，无法校验来源摘要及帧级时序。建议从原始轨迹重新导出。",
+                          UserWarning, stacklevel=2)
+        elif simulation.get("observation") != "qpos":
+            for field in ("observation.state", "observation.camera_state", "observation.current_state",
+                          "observation.frame_id", "control_tick", "observation.camera_tick",
+                          "observation.state_tick", "timing"):
+                if field not in fields:
+                    fields.append(field)
         columns = data.hf_dataset.select_columns(fields).with_format("numpy")[:]
         check_rows(columns, bounds, d.fps)
         verify_export(root, simulation, columns, bounds)

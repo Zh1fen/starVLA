@@ -153,6 +153,14 @@ def test_control_and_camera_match_the_observations():
         broken["control"][1].update(change)
         with pytest.raises(ValueError):
             check_trace(frames, broken, cfg)
+    broken = deepcopy(trace)
+    broken["control"][1]["observed"] = 1.45
+    with pytest.raises(ValueError, match="控制时序"):
+        check_trace(frames, broken, cfg)
+    changed = deepcopy(frames)
+    changed[1][0]["camera_state"] = state + 1
+    with pytest.raises(ValueError, match="同帧"):
+        check_trace(changed, trace, cfg)
     cfg["alignment"] = "aligned"
     with pytest.raises(ValueError):
         check_trace(frames, trace, cfg)
@@ -220,7 +228,7 @@ def test_qpos_only_conversion_checks_trajectory():
 
 
 def test_export_rejects_modified_action_or_frame(tmp_path):
-    from starVLA.simulation.data.provenance import verify_export, action_id, dataset_meta
+    from starVLA.simulation.data.provenance import verify_export, action_id, dataset_meta, origin_digest
 
     m = dataset_meta(dict(env_id="Test", actual_control="joint", control_hz=10, physics_hz=100,
                           alignment="latest"), "replay")
@@ -229,8 +237,12 @@ def test_export_rejects_modified_action_or_frame(tmp_path):
             "timing": np.zeros((2, 4)), "action": np.zeros((2, 1))}
     uid = action_id("Test", 4, "joint", data["action"])
     (tmp_path/"meta").mkdir()
-    (tmp_path/"meta/replay.jsonl").write_text(json.dumps(
-        dict(seed=4, action_uid=uid, export_uid=uid, source_uid=uid)))
+    for key in ("observation.state", "observation.camera_state", "observation.current_state"):
+        data[key] = np.zeros((2, 3))
+    row = dict(seed=4, action_uid=uid, export_uid=uid, source_uid="f"*64)
+    row["origin_digest"] = origin_digest(row)
+    manifest = tmp_path/"meta/replay.jsonl"
+    manifest.write_text(json.dumps(row))
     verify_export(tmp_path, m, data, [(0, 2)])
     for key in data:
         copy = {k: v.copy() for k, v in data.items()}
@@ -239,3 +251,104 @@ def test_export_rejects_modified_action_or_frame(tmp_path):
             verify_export(tmp_path, m, copy, [(0, 2)])
     with pytest.raises(ValueError, match="来源"):
         verify_export(tmp_path, dict(m, timing_origin="online"), data, [(0, 2)])
+    for changed in [dict(row, source_uid=uid), dict(row, source_episode=3)]:
+        manifest.write_text(json.dumps(changed))
+        with pytest.raises(ValueError, match="来源"):
+            verify_export(tmp_path, m, data, [(0, 2)])
+
+
+@pytest.mark.parametrize("fault", ["source", "camera_state", "state", "same_frame_times",
+                                    "observation_order", "execution_order", "frame_time", "control_overlap"])
+def test_online_identity_and_timing(tmp_path, fault):
+    from starVLA.simulation.data.provenance import action_id, verify_export
+
+    m = dict(data_version=1, observation_source="online", timing_origin="online", env_id="Test",
+             actual_control="joint", control_hz=10, physics_hz=100, alignment="latest")
+    data = {"control_tick": np.array([0, 10, 20]), "observation.camera_tick": np.array([0, 0, 20]),
+            "observation.state_tick": np.array([0, 10, 20]), "observation.frame_id": np.array([1, 1, 2]),
+            "timing": np.array([[-.1, 0., .01, .04], [-.1, 0., .1, .12], [.15, .17, .2, .21]]),
+            "action": np.zeros((3, 1)), "observation.state": np.arange(3)[:, None],
+            "observation.current_state": np.arange(3)[:, None], "observation.camera_state": np.array([[0], [0], [2]])}
+    uid = action_id("Test", 4, "joint", data["action"])
+    path = tmp_path/"meta/replay.jsonl"
+    path.parent.mkdir()
+    row = dict(seed=4, action_uid=uid, export_uid=uid, source_uid=uid)
+    path.write_text(json.dumps(row))
+    verify_export(tmp_path, m, data, [(0, 3)])
+    if fault == "source":
+        path.write_text(json.dumps(dict(row, source_uid="f"*64)))
+    elif fault == "camera_state":
+        data["observation.camera_state"][1, 0] += 1
+    elif fault == "state":
+        data["observation.state"][1, 0] += 1
+    elif fault == "same_frame_times":
+        data["timing"][1, :2] -= .05
+    elif fault == "observation_order":
+        data["timing"][1, 2] = .005
+    elif fault == "execution_order":
+        data["timing"][1, 2:] = [.02, .03]
+    elif fault == "frame_time":
+        data["timing"][2, :2] = [-.2, -.1]
+    else:
+        data["timing"][1, 2] = .03
+    with pytest.raises(ValueError):
+        verify_export(tmp_path, m, data, [(0, 3)])
+
+
+def test_validation_publication_and_resume(tmp_path, monkeypatch):
+    """在发布权重和指标之间中断，旧指针仍能读，续训只认已恢复的训练进度。"""
+    import torch
+    from starVLA.simulation.policy.checkpoint import (
+        checkpoint_candidates, publish_validation, recover_validation,
+    )
+
+    def save(step, score):
+        publish_validation(tmp_path, dict(step=step, val_l1=score), {"x": torch.tensor(step)})
+
+    save(2, .2)
+    save(3, .4)
+    original = Path.replace
+
+    def interrupt(path, dest):
+        if dest.name == "validation.jsonl":
+            raise InterruptedError
+        return original(path, dest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt)
+        with pytest.raises(InterruptedError):
+            save(4, .1)
+    _, files = checkpoint_candidates(tmp_path)
+    assert list(files) == [2]
+    assert torch.load(files[2], weights_only=True)["x"].item() == 2
+    assert json.loads((tmp_path/"best_loss.json").read_text())["step"] == 2
+    save(4, .1)
+    (tmp_path/"best_loss.json").write_text("{")
+    scores, files = checkpoint_candidates(tmp_path)
+    assert list(files) == [4] and scores == {2: .2, 3: .4, 4: .1}
+    recover_validation(tmp_path, 2)
+    assert json.loads((tmp_path/"best_loss.json").read_text())["step"] == 2
+    save(3, .15)
+    scores, files = checkpoint_candidates(tmp_path)
+    assert scores == {2: .2, 3: .15} and list(files) == [3]
+    assert torch.load(files[3], weights_only=True)["x"].item() == 3
+
+
+def test_unverified_best_cannot_replace_periodic_checkpoint(tmp_path):
+    from starVLA.simulation.policy.checkpoint import checkpoint_candidates
+
+    root = tmp_path/"checkpoints"
+    marker = root/"steps_500_state"/"complete.json"
+    marker.parent.mkdir(parents=True)
+    weights = root/"steps_500_pytorch_model.pt"
+    weights.write_bytes(b"500")
+    marker.write_text(json.dumps(dict(step=500, model=weights.name)))
+    (tmp_path/"validation.jsonl").write_text(json.dumps(dict(step=500, val_l1=.1)))
+    (tmp_path/"best_loss.pt").write_bytes(b"1000")
+    (tmp_path/"best_loss.json").write_text(json.dumps(dict(step=500, val_l1=.1)))
+    assert checkpoint_candidates(tmp_path)[1] == {500: weights}
+    (tmp_path/"best_loss.json").write_text("{")
+    assert checkpoint_candidates(tmp_path)[1] == {500: weights}
+    marker.write_text(json.dumps(dict(step=501, model=weights.name)))
+    with pytest.raises(ValueError, match="断点"):
+        checkpoint_candidates(tmp_path)

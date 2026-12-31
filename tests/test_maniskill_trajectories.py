@@ -389,7 +389,7 @@ def test_checkpoint_recording_overrides_yaml_expert(tmp_path):
     parser = run.build_parser()
     args = parser.parse_args(["--checkpoint", "weights.pt", "--collect", str(tmp_path / "data")])
     cfg, source, solver = run.prepare(args, parser, {"policy": "feedback"})
-    assert cfg["policy"] == "act_checkpoint" and cfg["checkpoint"] == "weights.pt"
+    assert cfg["policy"] == "checkpoint" and cfg["checkpoint"] == "weights.pt"
     assert solver is None and source is None
 
 
@@ -397,7 +397,7 @@ def test_checkpoint_selection_overrides_yaml_expert():
     parser = run.build_parser()
     args = parser.parse_args(["--select-from", "experiment"])
     cfg, source, solver = run.prepare(args, parser, {"policy": "feedback", "checkpoint": "stale.pt"})
-    assert cfg["policy"] == "act_checkpoint" and cfg["select_from"] == "experiment"
+    assert cfg["policy"] == "checkpoint" and cfg["select_from"] == "experiment"
     assert "checkpoint" not in cfg and solver is None and source is None
 
 
@@ -564,3 +564,98 @@ def test_merged_copy_nested_source_and_tamper(tmp_path):
         h5["traj_0/success"] = [True, True, False]
     with pytest.raises(ValueError, match="失败"):
         run.merge_native([merged, tmp_path/"c"], tmp_path/"bad")
+
+
+def test_npz_source_after_replay(tmp_path):
+    """检查完整回放在仿真结束时调用的来源解析，旧录制不得猜测来源。"""
+    from starVLA.simulation.data.provenance import lineage, action_id
+
+    cfg = dict(env_id="Test-v1", actual_control="pd_joint_pos", policy="third_party")
+    path = tmp_path/"episode_0007.npz"
+    commands = np.zeros((2, 2), dtype=np.float32)
+    uid = action_id("Test-v1", 7, "pd_joint_pos", commands)
+    for extra, kind, idx in [({}, "legacy_npz", 0),
+                             (dict(source_type="policy", source_episode=3, source_uid=uid), "policy", 3)]:
+        np.savez(path, initial=np.ones((1, 3)), actions=commands, seed=7, settings=json.dumps(cfg), **extra)
+        archive = Trajectories(path)
+        with archive.open() as raw:
+            row = archive.rows[0]
+            item = lineage(archive, row, archive.read(raw, row, env_stub()).actions)
+        assert (item["source_type"], item["source_episode"], item["source_uid"]) == (kind, idx, uid)
+    np.savez(path, initial=np.ones((1, 3)), actions=commands+.25, seed=7, settings=json.dumps(cfg),
+             source_type="policy", source_episode=3, source_uid=uid)
+    with pytest.raises(ValueError, match="来源"):
+        Trajectories(path)
+    (tmp_path/".recording").touch()
+    with pytest.raises(ValueError, match="尚未提交"):
+        Trajectories(path)
+
+
+@pytest.mark.skipif(not os.getenv("STARVLA_TEST_PHYSICS"), reason="需要 ManiSkill 无头渲染")
+def test_npz_record_replay_and_collect(tmp_path):
+    from pathlib import Path
+    from starVLA.simulation.data.provenance import action_id
+
+    raw, out, data = (tmp_path/k for k in ("raw", "out", "dataset"))
+    task = Path(run.__file__).parent/"configs/piper_x.yaml"
+    run.main(["--config", str(task), "--size", "112", "--seed", "7510", "--episodes", "1",
+              "--record", "--no-video", "--output", str(raw)])
+    run.main(["--replay", str(raw/"episode_0000.npz"), "--no-video", "--collect", str(data),
+              "--output", str(out)])
+    live = json.loads((raw/"sources.jsonl").read_text())
+    replay = json.loads((data/"meta/replay.jsonl").read_text())
+    with np.load(raw/"episode_0000.npz", allow_pickle=False) as z:
+        uid = action_id("StarVLA-Tabletop-v1", 7510, "pd_joint_pos", z["actions"])
+    assert live["source_uid"] == replay["source_uid"] == replay["export_uid"] == uid
+    assert replay["source_type"] == "scripted" and replay["replay_success"]
+    assert json.loads((data/"meta/starvla.json").read_text())["timing_origin"] == "replay"
+
+
+@pytest.mark.parametrize("outcome", ["partial", "empty", "error"])
+def test_parallel_publication_with_one_or_no_archives(tmp_path, monkeypatch, outcome):
+    """保留实际分区、HDF5 合并与发布，只替换物理录制和进程启动。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from starVLA.simulation.maniskill import parallel
+    from starVLA.simulation.data.provenance import lineage, write_origins
+
+    def record(cfg, make, directory, *, record, partition):
+        assert record and partition
+        seed = cfg["seed"]
+        if outcome == "error" and seed == 71:
+            raise OSError("模拟磁盘错误")
+        success = outcome != "empty" and seed == 70
+        row = dict(seed=seed, replay_success=success, success=success)
+        if success:
+            path = sample(directory)
+            manifest = json.loads(path.with_suffix(".json").read_text())
+            manifest["episodes"] = manifest["episodes"][:1]
+            path.with_suffix(".json").write_text(json.dumps(manifest))
+            archive = Trajectories(directory)
+            with archive.open() as h5:
+                entry = lineage(archive, archive.rows[0], h5["traj_0/actions"])
+            write_origins(directory, [entry])
+            row["source_uid"] = entry["source_uid"]
+        (directory/"results.json").write_text(json.dumps(dict(
+            requested=1, completed=1, verified=int(success), episodes=[row])))
+
+    monkeypatch.setattr(parallel, "run_series", record)
+    monkeypatch.setattr(parallel, "ProcessPoolExecutor", lambda n, **_: ThreadPoolExecutor(n))
+    cfg = dict(seed=70, episodes=2, parallel=2)
+    if outcome == "error":
+        with pytest.raises(OSError, match="模拟磁盘错误"):
+            parallel.parallel_record(cfg, None, tmp_path)
+        assert not (tmp_path/"results.json").exists() and not (tmp_path/"merged").exists()
+        return
+    if outcome == "empty":
+        with pytest.raises(RuntimeError, match="没有成功"):
+            parallel.parallel_record(cfg, None, tmp_path)
+        assert not (tmp_path/"merged").exists()
+    else:
+        parallel.parallel_record(cfg, None, tmp_path)
+        merged = Trajectories(tmp_path/"merged")
+        assert len(merged.rows) == 1 and merged.rows[0]["episode_seed"] == 70
+    result = json.loads((tmp_path/"results.json").read_text())
+    assert result["completed"] == result["requested"] == 2
+    assert result["verified"] == int(outcome == "partial")
+    assert [r["merged_episode"] for r in result["episodes"]] == (
+        [0, None] if outcome == "partial" else [None, None])

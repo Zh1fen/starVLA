@@ -1,4 +1,5 @@
 """仿真权重适配。等待动作生效的期间，已解码的目标固定在请求时刻的坐标系。"""
+import json
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +9,87 @@ from ..settings import mark_sources
 from ..robot.embodiment import check_guard_version, check_interface, validate_layout
 from . import legacy
 from .models import check_policy_spec, create_model
+
+
+def _validation_history(root):
+    path = root/"validation.jsonl"
+    history = {}
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            row = json.loads(line)
+            step = row["step"]
+            if type(step) is not int or step <= 0 or not np.isfinite(row["val_l1"]):
+                raise ValueError("验证记录的步数或损失无效")
+            if "model" in row and row["model"] != f"best_loss_step_{step}.pt":
+                raise ValueError("最优权重与验证步数不符")
+            history[step] = row
+    return history
+
+
+def _write_history(root, history):
+    # 日志是唯一的发布记录。便捷索引即使中断也可由它重建，筛选器不读可变别名。
+    path = root/"validation.jsonl"
+    tmp = root/".validation.tmp"
+    tmp.write_text("".join(json.dumps(r)+"\n" for r in history.values()))
+    tmp.replace(path)
+    info = root/"best_loss.json"
+    best = min((r for r in history.values() if "model" in r), key=lambda r: r["val_l1"], default=None)
+    if best is not None:
+        tmp = root/".best_loss.tmp"
+        tmp.write_text(json.dumps(best))
+        tmp.replace(info)
+    elif not history:
+        info.unlink(missing_ok=True)
+
+
+def publish_validation(root, record, weights):
+    """先发布按步数命名的权重，再原子提交验证历史。单个训练目录只允许一个写入者。"""
+    import torch
+
+    history = _validation_history(root)
+    step = record["step"]
+    if type(step) is not int or step <= max(history, default=0) or not np.isfinite(record["val_l1"]):
+        raise ValueError("验证进度未递增或损失无效，请检查续训进度")
+    if all(record["val_l1"] < row["val_l1"] for row in history.values()):
+        path = root/f"best_loss_step_{step}.pt"
+        tmp = path.with_suffix(".tmp")
+        try:
+            torch.save(weights, tmp)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        record = dict(record, model=path.name)
+    history[step] = record
+    _write_history(root, history)
+
+
+def recover_validation(root, completed):
+    """恢复到最后完整训练断点，丢弃之后的验证记录，保留未引用的权重文件。"""
+    history = {n: row for n, row in _validation_history(root).items() if n <= completed}
+    _write_history(root, history)
+
+
+def checkpoint_candidates(root):
+    """同一步优先完整断点。旧版可变 best_loss.pt 无法核对步数，只允许显式加载。"""
+    history = _validation_history(root)
+    candidates = {}
+    for marker in (root/"checkpoints").glob("steps_*_state/complete.json"):
+        row = json.loads(marker.read_text())
+        step = row["step"]
+        path = marker.parent.parent/f"steps_{step}_pytorch_model.pt"
+        if (type(step) is not int or step < 1 or marker.parent.name != f"steps_{step}_state"
+                or row.get("model") != path.name or not path.is_file()):
+            raise ValueError(f"断点目录、发布记录与权重不一致 {marker}")
+        candidates[step] = path
+    best = min((r for r in history.values() if "model" in r), key=lambda r: r["val_l1"], default=None)
+    if best is not None and best["step"] not in candidates:
+        path = root/best["model"]
+        if not path.is_file():
+            raise FileNotFoundError(f"缺少已发布的最优权重 {path}")
+        candidates[best["step"]] = path
+    if not candidates:
+        raise FileNotFoundError(f"未找到可核对步数的权重 {root}，旧版 best_loss.pt 请使用 --checkpoint")
+    return {step: row["val_l1"] for step, row in history.items()}, candidates
 
 
 def normalize(x, spec, inverse=False):

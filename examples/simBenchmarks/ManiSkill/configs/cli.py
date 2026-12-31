@@ -145,6 +145,9 @@ def _scene(args, parser, raw, overrides):
         base.update({k: raw[k] for k in visual})
         overrides.pop("episodes", None)
         cfg = resolve_config(base, overrides, replay_yaml=visual)
+        for key in raw.keys()-visual:
+            if key not in cfg or raw[key] != cfg[key]:
+                cfg["config_overrides"][key] = dict(value=raw[key], source="yaml")
         cfg["replay"] = str(source.path)
         mark_sources(cfg, "cli", "replay")
         if args.episodes is not None:
@@ -165,7 +168,8 @@ def _bind_policy(args, parser, cfg, source, raw, overrides):
     if args.checkpoint or args.select_from:
         # 权重评测不使用 YAML 中的脚本专家，候选权重由筛选器逐个记录。
         cfg["config_overrides"]["policy"] = dict(value=cfg["policy"], source=cfg["config_sources"]["policy"])
-        cfg.update(policy="act_checkpoint")
+        # 模型类型由 load_policy 核对权重目录中的 config.yaml 后绑定。
+        cfg.update(policy="checkpoint")
         for key in ("checkpoint", "select_from", *EXPERT_OPTIONS):
             if key in cfg:
                 cfg["config_overrides"][key] = dict(value=cfg.pop(key), source=cfg["config_sources"][key])
@@ -196,9 +200,10 @@ def _bind_policy(args, parser, cfg, source, raw, overrides):
         parser.error("--attempts 只用于整回合专家")
     if solver:
         if any(k in cfg for k in ("inference_hz", "action_hz", "scheduler")) or any(
-                k in overrides for k in ("horizon", "refresh")):
+                k in overrides or k in raw for k in ("horizon", "refresh")):
             parser.error("整回合专家自行推进环境，不使用模型时序参数")
-        if args.mode not in (None, "step") or args.delay_ms:
+        if (overrides.get("mode", raw.get("mode", "step")) != "step"
+                or type(cfg["delay_ms"]) is not int or cfg["delay_ms"] != 0):
             parser.error("整回合专家直接推进环境，请使用 step 模式且不注入延迟")
         cfg.update(mode="step", refresh=1, delay_ms=0)
         cfg["timing_sources"]["refresh"] = "solver"
@@ -228,7 +233,12 @@ def _validate_clock(args, parser, cfg):
     if any(type(cfg[k]) is not int or cfg[k] <= 0 for k in ("episodes", "steps", "size")) or (
             type(cfg["delay_ms"]) is not int or cfg["delay_ms"] < 0):
         parser.error("分辨率、步数、回合数或延迟无效")
-    if cfg["seed"] + cfg["episodes"] > 2**32:
+    count = cfg["per_cell"]*16 if cfg.get("per_cell") else cfg["episodes"]
+    if ms.solver(cfg["policy"]):
+        if cfg.get("attempts", count) < count:
+            parser.error("尝试次数必须覆盖请求的轨迹数")
+        count = cfg.get("attempts", max(20, 10*count))
+    if cfg["seed"] + count > 2**32 and not args.replay:
         parser.error("种子范围超出 32 位整数")
     if scripted and cfg.get("action_hz", cfg["control_hz"]) != cfg["control_hz"]:
         parser.error("内置逐步脚本按控制周期生成动作，不能重解释 action_hz")
@@ -244,6 +254,13 @@ def _operation(args, parser, cfg, source):
     options = cfg.get("reset_options", {})
     if not isinstance(options, dict) or type(options.get("reconfigure", False)) is not bool:
         parser.error("reset_options 必须是映射，reconfigure 必须是布尔值")
+    if args.select_from and options.get("reconfigure") is False:
+        parser.error("同种子筛选要求逐回合重建场景，不能关闭 reconfigure")
+    if (args.select_from or args.checkpoint) and "reconfigure" not in options:
+        if "reset_options" in cfg:
+            cfg["config_overrides"]["reset_options"] = dict(value=options, source="yaml")
+        cfg["reset_options"] = dict(options, reconfigure=True)
+        mark_sources(cfg, "evaluation", "reset_options")
     if args.parallel is not None:
         if (not args.record or args.collect or args.inspect or args.replay or args.checkpoint or args.select_from
                 or cfg["mode"] != "step" or cfg["policy"] not in ("table", "pick", "push")

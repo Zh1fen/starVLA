@@ -28,6 +28,14 @@ def action_id(env_id, seed, control, actions):
     return h.hexdigest()
 
 
+def origin_digest(row):
+    """绑定来源与派生动作。转换控制器后两个 UID 可不同，路径移动不影响校验。"""
+    fields = ("seed", "steps", "source_type", "source_episode", "source_uid", "action_uid",
+              "export_uid", "episode_id" if "episode_id" in row else "episode")
+    payload = json.dumps([row.get(k) for k in fields], separators=(",", ":")).encode()
+    return sha256(payload).hexdigest()
+
+
 def load_origins(path, rows):
     """支持旧合并清单。只读当前归档，永不跟随清单中的外部路径。"""
     if path.name != "trajectory.h5" or not (path.parent/"sources.jsonl").is_file():
@@ -43,6 +51,8 @@ def load_origins(path, rows):
             raise ValueError("来源清单的回合号、种子或长度与轨迹不符")
         if item.get("version") == 1 and not all(item.get(k) for k in ("source_uid", "action_uid")):
             raise ValueError("版本 1 的来源清单缺少动作摘要")
+        if "origin_digest" in item and item["origin_digest"] != origin_digest(item):
+            raise ValueError("来源清单与派生动作的绑定不一致")
         result[idx] = item
     return result
 
@@ -76,42 +86,67 @@ def write_origins(folder, records):
     ids = {r["source_uid"] for r in records}
     if len(ids) != len(records):
         raise ValueError("重复合并同一原始回合或它的派生轨迹")
-    (folder/"sources.jsonl").write_text("".join(json.dumps(r)+"\n" for r in records))
+    with (folder/"sources.jsonl").open("x") as output:
+        for row in records:
+            print(json.dumps(dict(row, origin_digest=origin_digest(row))), file=output)
 
 
 def verify_export(root, meta, columns, bounds):
     """核对导出的扁平动作。多臂原生字典和展平后的摘要分开记录。"""
     if "data_version" not in meta:
+        if any(k in meta for k in ("observation_source", "timing_origin", "origin_digest")):
+            raise ValueError("示范包含新版来源字段却未声明 data_version")
         return
     source = meta.get("observation_source")
     clock = {"online": "online", "replay": "replay", "official_replay": "none"}
-    if (meta["data_version"] != 1 or source not in clock or meta.get("timing_origin") != clock[source]
+    if (type(meta["data_version"]) is not int or meta["data_version"] != 1
+            or meta.get("origin_digest", "sha256") != "sha256"
+            or source not in clock or meta.get("timing_origin") != clock[source]
             or (source == "official_replay") != (meta.get("observation") == "qpos")):
         raise ValueError("不支持的示范版本或观测与时序来源不一致")
     rows = (root/"meta/replay.jsonl").read_text().splitlines()
     for i, (line, (a, b)) in enumerate(zip(rows, bounds, strict=True)):
         row = json.loads(line)
         uid = action_id(meta["env_id"], row["seed"], meta["actual_control"], columns["action"][a:b])
+        bound = "origin_digest" in meta or "origin_digest" in row
         if (not row.get("source_uid") or not row.get("action_uid") or row.get("export_uid") != uid
+                or (source == "online" and row["source_uid"] != uid)
+                or (bound and row.get("origin_digest") != origin_digest(row))
                 or (isinstance(meta["actual_control"], str) and uid != row["action_uid"])):
             raise ValueError(f"回合 {i} 的动作、控制器或来源摘要不一致")
         if source == "official_replay":
             continue
-        control = np.arange(b-a)*(meta["physics_hz"]//meta["control_hz"])
+        hz, rate = meta["physics_hz"], meta["control_hz"]
+        if (type(hz) is not int or type(rate) is not int or rate <= 0 or hz < rate or hz % rate
+                or meta["alignment"] not in ("aligned", "latest")):
+            raise ValueError("非法的控制频率或本体对齐方式")
+        control = np.arange(b-a)*(hz//rate)
         capture = columns["observation.camera_tick"][a:b].reshape(-1)
         frame = columns["observation.frame_id"][a:b].reshape(-1)
         state = capture if meta["alignment"] == "aligned" else control
         timing = columns["timing"][a:b]
+        same = np.diff(frame) == 0
         if (not np.array_equal(columns["control_tick"][a:b].reshape(-1), control)
                 or not np.array_equal(columns["observation.state_tick"][a:b].reshape(-1), state)
-                or capture[0] < 0 or np.any(capture > control) or np.any(np.diff(capture) < 0)
+                or len(capture) != b-a or len(frame) != b-a or capture[0] != 0 or np.any(capture > control) or np.any(np.diff(capture) < 0)
                 or frame[0] < 0 or np.any(np.diff(frame) < 0)
-                or np.any((np.diff(frame) == 0) != (np.diff(capture) == 0))
-                or not np.isfinite(timing).all() or np.any(np.diff(timing, axis=1) < 0)):
+                or np.any(same != (np.diff(capture) == 0))
+                or timing.shape != (b-a, 4) or not np.isfinite(timing).all()
+                or np.any(np.diff(timing, axis=1) < 0) or np.any(np.diff(timing, axis=0) < 0)
+                or np.any(timing[1:, 2] < timing[:-1, 3])
+                or np.any(np.diff(timing[:, :2], axis=0)[same] != 0)):
             raise ValueError(f"回合 {i} 的相机、控制或本体时间不一致")
+        camera = columns["observation.camera_state"][a:b]
+        current = columns["observation.current_state"][a:b]
+        chosen = camera if meta["alignment"] == "aligned" else current
+        if (camera.shape != current.shape or not np.isfinite(camera).all() or not np.isfinite(current).all()
+                or not np.array_equal(camera[:-1][same], camera[1:][same])
+                or not np.array_equal(camera[capture == control], current[capture == control])
+                or not np.array_equal(columns["observation.state"][a:b], chosen)):
+            raise ValueError(f"回合 {i} 的同帧本体状态或观测对齐不一致")
 
 
 def dataset_meta(cfg, source):
-    return dict(cfg, data_version=1, observation_source=source,
+    return dict(cfg, data_version=1, origin_digest="sha256", observation_source=source,
                 timing_origin={"online": "online", "replay": "replay",
                                "official_replay": "none"}[source])
