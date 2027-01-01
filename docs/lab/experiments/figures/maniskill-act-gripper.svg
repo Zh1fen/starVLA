@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="504" viewBox="0 0 1024 504" role="img" aria-labelledby="title desc">
+<title id="title">ACT 的 24 项预测中只有前 10 项得到执行</title>
+<desc id="desc">PiPER X 静态放置，步进重规划 5 Hz。100 个窗口的第十项夹爪指令中位数为 −0.052，第 24 项为 +0.617，后十四项被新预测替换。</desc>
+<rect width="1024" height="504" rx="10" fill="#ffffff"/>
+<g font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif">
+<text x="38" y="44" text-anchor="start" font-weight="700" font-size="25" fill="#142d40">5 Hz 重规划时，ACT 预测的松爪动作落在了被替换的后半段</text>
+<text x="38" y="77" text-anchor="start" font-weight="400" font-size="15" fill="#466075">PiPER X 静态放置    /    每回合第 260–359 步    /    10 个种子，共 100 个窗口    /    实线为中位数，阴影为第 10–90 百分位</text>
+<rect x="75" y="105" width="380" height="322" fill="#eaf6f3"/>
+<rect x="455" y="105" width="532" height="322" fill="#f0f3f7"/>
+<text x="265" y="131" text-anchor="middle" font-weight="700" font-size="17" fill="#006b63">实际执行 · 前 10 项</text>
+<text x="721" y="131" text-anchor="middle" font-weight="700" font-size="17" fill="#637084">被下一块替换 · 后 14 项</text>
+<path d="M75 196H987" stroke="#d9e2e9" stroke-width="1"/>
+<text x="62" y="201" text-anchor="end" font-weight="400" font-size="14" fill="#51667b">+0.50</text>
+<path d="M75 241.5H987" stroke="#d9e2e9" stroke-width="1"/>
+<text x="62" y="246.5" text-anchor="end" font-weight="400" font-size="14" fill="#51667b">+0.25</text>
+<path d="M75 287H987" stroke="#98abb3" stroke-width="1"/>
+<text x="62" y="292" text-anchor="end" font-weight="400" font-size="14" fill="#51667b">0</text>
+<path d="M75 332.5H987" stroke="#d9e2e9" stroke-width="1"/>
+<text x="62" y="337.5" text-anchor="end" font-weight="400" font-size="14" fill="#51667b">−0.25</text>
+<path d="M75 378H987" stroke="#d9e2e9" stroke-width="1"/>
+<text x="62" y="383" text-anchor="end" font-weight="400" font-size="14" fill="#51667b">−0.50</text>
+<polygon points="94,405.7 132,398.3 170,386.5 208,373.7 246,360.3 284,353.6 322,342.7 360,334.5 398,325.1 436,313.8 474,309.9 512,299.4 550,290.1 588,283.7 626,275.9 664,264.7 702,251.8 740,242.4 778,236 816,229.8 854,220.3 892,208.8 930,197.2 968,186.6 968,169.4 930,170.6 892,174 854,181 816,190.2 778,195.8 740,202.3 702,209.6 664,219.5 626,232.9 588,241.3 550,250.9 512,260.9 474,274.1 436,282.4 398,294.4 360,305.3 322,313.8 284,326.5 246,334 208,345.4 170,354.7 132,363.7 94,371.1" fill="#1b7589" opacity="0.14"/>
+<path d="M455 105V427" stroke="#71899b" stroke-width="1.4" stroke-dasharray="5 5"/>
+<path d="M75 427H987" stroke="#bdcdd8"/>
+<polyline points="94,384.9 132,377.8 170,369.1 208,360 246,347.1 284,338.9 322,327.6 360,320.4 398,308.4 436,296.5 474,288.7 512,276 550,266.2 588,258.8 626,249.8 664,237.8 702,226.6 740,219.3 778,213.6 816,207.7 854,199.1 892,190.4 930,181.2 968,174.7" stroke="#788aa0" stroke-width="3" fill="none"/>
+<polyline points="94,384.9 132,377.8 170,369.1 208,360 246,347.1 284,338.9 322,327.6 360,320.4 398,308.4 436,296.5" stroke="#00786a" stroke-width="4" fill="none"/>
+<circle cx="94" cy="384.9" r="3.2" fill="#00786a"/>
+<text x="94" y="451" text-anchor="middle" font-weight="400" font-size="14" fill="#006b63">1</text>
+<circle cx="132" cy="377.8" r="3.2" fill="#00786a"/>
+<text x="132" y="451" text-anchor="middle" font-weight="400" font-size="14" fill="#006b63">2</text>
+<circle cx="170" cy="369.1" r="3.2" fill="#00786a"/>
+<circle cx="208" cy="360" r="3.2" fill="#00786a"/>
+<text x="208" y="451" text-anchor="middle" font-weight="400" font-size="14" fill="#006b63">4</text>
+<circle cx="246" cy="347.1" r="3.2" fill="#00786a"/>
+<circle cx="284" cy="338.9" r="3.2" fill="#00786a"/>
+<text x="284" y="451" text-anchor="middle" font-weight="400" font-size="14" fill="#006b63">6</text>
+<circle cx="322" cy="327.6" r="3.2" fill="#00786a"/>
+<circle cx="360" cy="320.4" r="3.2" fill="#00786a"/>
+<text x="360" y="451" text-anchor="middle" font-weight="400" font-size="14" fill="#006b63">8</text>
+<circle cx="398" cy="308.4" r="3.2" fill="#00786a"/>
+<circle cx="436" cy="296.5" r="5.2" fill="#00786a"/>
+<text x="436" y="451" text-anchor="middle" font-weight="700" font-size="14" fill="#006b63">10</text>
+<circle cx="474" cy="288.7" r="3.2" fill="#657993"/>
+<text x="474" y="451" text-anchor="middle" font-weight="400" font-size="14" fill="#4f6478">11</text>
+<circle cx="512" cy="276" r="3.2" fill="#657993"/>
+<text x="512" y="451" text-anchor="middle" font-weight="400" font-size="14" fill="#4f6478">12</text>
+<circle cx="550" cy="266.2" r="3.2" fill="#657993"/>
+<circle cx="588" cy="258.8" r="3.2" fill="#657993"/>
+<text x="588" y="451" text-anchor="middle" font-weight="400" font-size="14" fill="#4f6478">14</text>
+<circle cx="626" cy="249.8" r="3.2" fill="#657993"/>
+<circle cx="664" cy="237.8" r="3.2" fill="#657993"/>
+<text x="664" y="451" text-anchor="middle" font-weight="400" font-size="14" fill="#4f6478">16</text>
+<circle cx="702" cy="226.6" r="3.2" fill="#657993"/>
+<circle cx="740" cy="219.3" r="3.2" fill="#657993"/>
+<text x="740" y="451" text-anchor="middle" font-weight="400" font-size="14" fill="#4f6478">18</text>
+<circle cx="778" cy="213.6" r="3.2" fill="#657993"/>
+<circle cx="816" cy="207.7" r="3.2" fill="#657993"/>
+<text x="816" y="451" text-anchor="middle" font-weight="400" font-size="14" fill="#4f6478">20</text>
+<circle cx="854" cy="199.1" r="3.2" fill="#657993"/>
+<circle cx="892" cy="190.4" r="3.2" fill="#657993"/>
+<text x="892" y="451" text-anchor="middle" font-weight="400" font-size="14" fill="#4f6478">22</text>
+<circle cx="930" cy="181.2" r="3.2" fill="#657993"/>
+<circle cx="968" cy="174.7" r="5.2" fill="#657993"/>
+<text x="968" y="451" text-anchor="middle" font-weight="700" font-size="14" fill="#4f6478">24</text>
+<text x="407" y="273" text-anchor="end" font-weight="700" font-size="16" fill="#006b63">−0.052</text>
+<text x="952" y="159" text-anchor="end" font-weight="700" font-size="16" fill="#3f5774">+0.617</text>
+<text x="76" y="483" text-anchor="start" font-weight="400" font-size="15" fill="#465c70">夹爪指令从 −1（闭合）到 +1（张开）</text>
+<text x="983" y="483" text-anchor="end" font-weight="400" font-size="15" fill="#465c70">块内动作序号 · 每项 20 ms</text>
+</g>
+</svg>

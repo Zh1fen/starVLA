@@ -1,0 +1,10 @@
+# Phase 5.2 静态补验。5 Hz 基线保留在主对照。两组 FIFO 仅改变请求时刻。
+version: 1
+cases:
+  - {name: step2, mode: step, inference_hz: 2}
+  - {name: step10, mode: step, inference_hz: 10}
+  # 两份模型均为 24 步，100 ms 等于 5 步。由 FIFO 块实际开始执行时刻计数。
+  - {name: fifo_lead5, mode: realtime_async, refresh: 19, latency_ms: 100, strategy: fifo}
+  - {name: fifo_wait, mode: realtime_async, refresh: 24, latency_ms: 100, strategy: fifo}
+  # 新进程、相同噪声、相同任务，核对第一次测试的每个动作和状态。
+  - {name: jitter_adaptive, mode: realtime_async, inference_hz: 5, latency_ms: 200, jitter_ms: 80, cadence: adaptive}
