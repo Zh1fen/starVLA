@@ -221,6 +221,83 @@ class TestLingBotV2(unittest.TestCase):
             np.testing.assert_array_equal(ds[0]["action_is_pad"], np.arange(50) >= 2)
             np.testing.assert_array_equal(ds[1]["action_is_pad"], np.arange(50) >= 1)
 
+    def test_lerobot_registry_and_recipe(self):
+        from omegaconf import OmegaConf
+        from starVLA.dataloader.lerobot_datasets import DATASET_NAMED_MIXTURES, ROBOT_TYPE_CONFIG_MAP
+
+        recipe = OmegaConf.load("examples/simBenchmarks/Robotwin/train_files/lingbot_v2/lingbot_v2_robotwin.yaml")
+        data = recipe.datasets.vla_data
+        self.assertEqual(data.dataset_py, "lerobot_datasets")
+        self.assertEqual(DATASET_NAMED_MIXTURES[data.data_mix], [("Clean/click_bell", 1.0, "lingbot_robotwin")])
+        clean = DATASET_NAMED_MIXTURES["lingbot_robotwin_clean"]
+        self.assertEqual(len({x[0] for x in clean}), 50)
+        self.assertTrue(all(x[0].startswith("Clean/") for x in clean))
+        self.assertEqual(len(DATASET_NAMED_MIXTURES["lingbot_robotwin_all"]), 100)
+        self.assertEqual(data.action_horizon, 50)
+        recipe.framework.use_alignment = False
+        self.assertFalse(data.use_alignment)
+        config = ROBOT_TYPE_CONFIG_MAP["lingbot_robotwin"]
+        self.assertEqual(config.action_keys[1], "action.left_gripper")
+        self.assertEqual(config.state_keys[1], "state.left_gripper")
+        self.assertEqual(config.transform().transforms, [])
+
+    def test_lerobot_fixed_statistics(self):
+        from tempfile import TemporaryDirectory
+        from starVLA.dataloader.gr00t_lerobot.datasets import LeRobotMixtureDataset
+
+        stats = {"robotwin": self.spec["statistics"]}
+        ds = SimpleNamespace(fixed_statistics=stats)
+        mixture = object.__new__(LeRobotMixtureDataset)
+        mixture.datasets = [ds, ds]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dataset_statistics.json"
+            mixture.save_dataset_statistics(path)
+            self.assertEqual(json.loads(path.read_text()), stats)
+            mixture.datasets.append(SimpleNamespace())
+            with self.assertRaises(ValueError):
+                mixture.save_dataset_statistics(path)
+            mixture.datasets = [ds]
+            path.write_text("{}")
+            with self.assertRaises(ValueError):
+                mixture.save_dataset_statistics(path)
+            self.assertEqual(path.read_text(), "{}")
+
+    def test_lerobot_alignment_and_padding(self):
+        from unittest.mock import patch
+        from starVLA.dataloader.gr00t_lerobot.datasets import LeRobotSingleDataset
+        from starVLA.dataloader.lerobot_datasets import ROBOT_TYPE_CONFIG_MAP
+        from examples.simBenchmarks.Robotwin.train_files.lingbot_v2.lerobot import LingBotRoboTwinDataset
+
+        ds = object.__new__(LingBotRoboTwinDataset)
+        ds.modality_configs = ROBOT_TYPE_CONFIG_MAP["lingbot_robotwin"].modality_config()
+        ds._modality_keys = ds._get_modality_keys()
+        ds._trajectory_lengths = np.array([78])
+        ds.horizon, ds.future = 50, True
+        offsets = ds._get_delta_indices()
+        np.testing.assert_array_equal(offsets["video.cam_high"], [0, 49])
+        np.testing.assert_array_equal(offsets["video.cam_right_wrist"], [0])
+        np.testing.assert_array_equal(offsets["action.left_joints"], np.arange(50))
+        raw = {key: np.array([i, i + 9]) for i, key in enumerate(ds.modality_keys["video"])}
+        raw[ds.modality_keys["language"][0]] = ["click"]
+        joints = np.linspace(0.01, 0.99, 14, dtype=np.float32)
+        for kind, length in (("state", 1), ("action", 50)):
+            blocks = np.split(np.tile(joints, (length, 1)), (6, 7, 13), axis=1)
+            raw.update(zip(ds.modality_keys[kind], blocks))
+        raw["action.left_gripper"][1:] = -1
+        with patch.object(LeRobotSingleDataset, "get_step_data", return_value=raw), patch.object(
+            ds, "get_trajectory_index", return_value=0
+        ):
+            sample = ds._pack_sample(ds.get_step_data(0, 77))
+        np.testing.assert_array_equal(sample["state"], joints)
+        np.testing.assert_array_equal(sample["action"], np.tile(joints, (50, 1)))
+        np.testing.assert_array_equal(sample["action_is_pad"], np.arange(50) >= 1)
+        self.assertEqual(sample["future_image"], [9])
+        self.assertEqual(sample["image"], [0, 1, 2])
+        self.assertFalse(sample.get("action_is_normalized", False))
+        ds.future = False
+        np.testing.assert_array_equal(ds._get_delta_indices()["video.cam_high"], [0])
+        self.assertNotIn("future_image", ds._pack_sample(raw))
+
     def test_layout_and_inverse(self):
         target = torch.linspace(-0.8, 0.9, 700).reshape(50, 14)
         padded = self.proc.pack(target, "action")

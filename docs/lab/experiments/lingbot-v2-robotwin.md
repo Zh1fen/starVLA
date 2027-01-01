@@ -86,7 +86,11 @@ A100 物理卡 0，LingBot-VLA v2 50K。选取旧 Clean 评测中上述 5 项的
 
 [权重转换与新增机器人](../../../examples/modelExtensions/LingBotVLA2/README.md) 说明了如何通过同一脚本的 `--release base` 和 `--release robotwin` 选择权重。训练默认读 `playground/Checkpoints/lingbot_v2_6b_base_starvla/checkpoints/model.safetensors`。Base 的 6 个分片映射到 1,708 个张量，转换保留原精度。相机顺序、状态和动作槽位以及归一化边界由 [robotwin.json](../../../examples/simBenchmarks/Robotwin/train_files/lingbot_v2/robotwin.json) 提供。评测脚本默认读已针对 RoboTwin 微调的 50K，测自己的权重需显式指定 `CHECKPOINT`。
 
-目前下载了 `playground/Datasets/RoboTwin/click_bell/aloha-agilex_clean_50` 的 50 条示范，共 3,855 个可采样时刻。示例用三路 RGB、语言和关节状态预测后续 50 步绝对关节指令，掩掉末尾填充。默认开启全部策略参数训练、BF16 和激活重算。三个教师网络仅产生监督信号。训练目标为流匹配、当前和未来深度、视频、负载均衡和路由器 z 损失之和。日志中的 `align/*` 只用于诊断。
+当前[训练配方](../../../examples/simBenchmarks/Robotwin/train_files/lingbot_v2/README.md)通过 `lerobot_datasets` 读取 StarVLA 发布的 LeRobot 数据。SYSU 已准备 Clean 的 50 个任务，共 2,500 条示范。默认单任务使用 `playground/Datasets/RoboTwin/Clean/click_bell/`，含 50 条示范、3,855 个可采样时刻。全套 Clean 使用 `--datasets.vla_data.data_mix lingbot_robotwin_clean`。
+
+此前使用 `aloha-agilex_clean_50` 的 HDF5 实验保留为历史记录。按关节序列匹配后，按铃任务的 50 条轨迹与 LeRobot 版的状态和动作一致，两版回合编号不同。新入口已在 H200 上用 CPU 验证 6B Base 单样本前向和反向，未更新权重。
+
+示例用三路 RGB、语言和关节状态预测后续 50 步绝对关节指令，掩掉末尾填充。默认开启全部策略参数训练、BF16 和激活重算。三个教师网络仅产生监督信号。训练目标为流匹配、当前和未来深度、视频、负载均衡和路由器 z 损失之和。日志中的 `align/*` 只用于诊断。
 
 ### 单卡检查
 

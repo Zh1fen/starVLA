@@ -296,3 +296,34 @@ DATASET_NAMED_MIXTURES = {
     "robotwin_task2": [("place_a2b_left", 1.0, "robotwin"), ("place_a2b_right", 1.0, "robotwin")],
     "arx_x5": [("arx_x5", 1.0, "arx_x5")],
 }
+
+
+class LingBotAgilexConfig(AgilexData50Config):
+    # 匹配 robotwin.json 的轴序，两个夹爪分别跟在所属机械臂之后。
+    state_keys = ["state.left_joints", "state.left_gripper", "state.right_joints", "state.right_gripper"]
+    action_keys = ["action.left_joints", "action.left_gripper", "action.right_joints", "action.right_gripper"]
+
+    def transform(self):
+        return ComposedModalityTransform(transforms=[])
+
+    def make_dataset(self, *, dataset_name, **kwargs):
+        from examples.simBenchmarks.Robotwin.train_files.lingbot_v2.lerobot import LingBotRoboTwinDataset
+
+        return LingBotRoboTwinDataset(**kwargs)
+
+
+ROBOT_TYPE_CONFIG_MAP["lingbot_robotwin"] = LingBotAgilexConfig()
+# 沿用上游的任务清单和采样权重，不根据下载进度动态改变训练集。
+for _split in ("Clean", "Randomized"):
+    _key = f"lingbot_robotwin_{_split.lower()}"
+    DATASET_NAMED_MIXTURES[_key] = [
+        (path, weight, "lingbot_robotwin")
+        for path, weight, _ in DATASET_NAMED_MIXTURES["robotwin_all_50"]
+        if path.startswith(_split + "/")
+    ]
+    for _entry in DATASET_NAMED_MIXTURES[_key]:
+        DATASET_NAMED_MIXTURES[f"{_key}_{_entry[0].split('/')[-1]}"] = [_entry]
+
+DATASET_NAMED_MIXTURES["lingbot_robotwin_all"] = (
+    DATASET_NAMED_MIXTURES["lingbot_robotwin_clean"] + DATASET_NAMED_MIXTURES["lingbot_robotwin_randomized"]
+)

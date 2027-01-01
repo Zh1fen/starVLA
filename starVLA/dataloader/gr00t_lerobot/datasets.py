@@ -2747,9 +2747,20 @@ class LeRobotMixtureDataset(Dataset):
         save_path = Path(save_path)
         save_path.parent.mkdir(parents=True, exist_ok=True)
         
-        # Build the data structure to save
+        # 保留固定本体的轴序和归一化参数。混用不同统计量会导致部署时错误反归一化。
+        fixed = [getattr(ds, "fixed_statistics", None) for ds in self.datasets]
+        if any(stats is not None for stats in fixed):
+            if any(stats != fixed[0] for stats in fixed):
+                raise ValueError("混合数据集使用了不一致的固定统计量")
+            if save_path.exists():
+                if json.loads(save_path.read_text()) != fixed[0]:
+                    raise ValueError(f"已有统计量与训练配置不一致: {save_path}")
+            else:
+                save_path.write_text(json.dumps(fixed[0], indent=2))
+            return
+
         statistics_data = {}
-        
+
         # Collect actually used keys from all datasets
         all_used_action_keys = []
         all_used_state_keys = []

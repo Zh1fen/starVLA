@@ -8,7 +8,26 @@
 
 [训练脚本](run_train.sh) 调用 StarVLA 的 [train_starvla.py](../../../../../starVLA/training/train_starvla.py)。单卡直接运行，多卡使用 `torch.distributed.run` 启动多个进程。两种模式都使用 `VLATrainer`。默认从通用 6B Base 初始化，在 `click_bell` 上微调全部策略参数，使用 BF16、激活重算、AdamW 和视觉对齐，共 1,000 步。官方 50 任务训练的优化器、批大小、数据组合和调度不同。
 
-[官方示范](https://huggingface.co/datasets/TianxingChen/RoboTwin2.0) 放在 `playground/Datasets/RoboTwin/<任务名>/aloha-agilex_clean_50/`，其中 `data/episodeN.hdf5` 对应 `instructions/episodeN.json` 的 seen 指令。输入为 t 时刻的三路 RGB 和 14 维关节状态，目标为 t+1 至 t+50 的绝对关节位置，忽略结尾填充。未来主视角取同一回合的 t+49 帧，越界时取最后一帧。每臂有六个关节和一个连续夹爪，夹爪槽位为 28 和 29。槽位和分位数边界见 [robotwin.json](robotwin.json)。
+### 使用 StarVLA 的 LeRobot 数据入口
+
+默认配方通过 `lerobot_datasets` 读取 [StarVLA/RoboTwin-Clean](https://huggingface.co/datasets/StarVLA/RoboTwin-Clean)。把仓库内的任务目录放在 `playground/Datasets/RoboTwin/Clean/` 下，例如 `Clean/click_bell/{data,meta,videos}`。每个任务有 50 条示范。只使用 Clean 时无需准备 Randomized。此前的 HDF5 配方仅用于复查旧实验，旧断点不能直接换数据源继续训练。
+
+[注册表](../data_registry/data_config.py) 复用 StarVLA 的 RoboTwin 任务清单和 50 步动作模板。[样本适配器](lerobot.py) 只处理 LingBot 的输入约定。相机顺序为主视角、左腕、右腕。每臂的六个关节后紧跟连续夹爪值。LeRobot 的 `action[t]` 已经是下一时刻目标，动作窗口从当前行开始，末尾补齐部分通过掩码排除。启用视觉对齐时，额外读取第 t+49 步的主视角，越界取本回合末帧。状态和动作在模型处理器中按 [robotwin.json](robotwin.json) 的分位数归一化一次，导出的统计量沿用相同轴序。
+
+| 训练范围 | `datasets.vla_data.data_mix` |
+| --- | --- |
+| 单任务，默认按铃 | `lingbot_robotwin_clean_click_bell`，末尾可换成对应任务名 |
+| Clean 全 50 个任务 | `lingbot_robotwin_clean` |
+| Randomized 全 50 个任务 | `lingbot_robotwin_randomized`，需单独准备 `Randomized/` |
+| 两个划分混合 | `lingbot_robotwin_all`，需两套数据齐全 |
+
+按配方显式选择任务，缺失任务会报错。先用下列命令从 Base 权重检查单个样本的前向、各项损失和反向梯度。该命令需要教师权重和足够的主机内存，不更新参数。
+
+```bash
+CUDA_VISIBLE_DEVICES="" PYTHONPATH=. OMP_NUM_THREADS=8 python tests/check_lingbot_batch.py --cpu
+```
+
+### 启动训练
 
 ```bash
 script=examples/simBenchmarks/Robotwin/train_files/lingbot_v2/run_train.sh
@@ -24,7 +43,7 @@ GPU=0,2 bash "$script" --trainer.strategy fsdp_cpu --framework.teacher_cpu true
 ```
 
 - `--framework.train_expert_only true` 冻结 VLM。只冻结视觉编码器用 `--framework.freeze_vision_encoder true`。关闭教师与辅助头用 `--framework.use_alignment false`。
-- 多任务可传 `--datasets.vla_data.data_mix click_bell,another_task`，任务数据须提前准备。每个进程累积的微批次数由 `--trainer.gradient_accumulation_steps N` 决定。
+- 全套 Clean 数据准备好后，用 `GPU=2 bash "$script" --datasets.vla_data.data_mix lingbot_robotwin_clean`。每个进程累积的微批次数由 `--trainer.gradient_accumulation_steps N` 决定。
 - `ddp` 支持单卡与多卡。Muon 对矩阵和打包专家执行 Newton–Schulz 更新，嵌入层、偏置等使用 AdamW。路由专家的 Muon 学习率按 √(32/4) 缩放。`fsdp_cpu` 需要至少两张 CUDA 卡且使用 AdamW。梯度累积期间可能保留未分片的梯度，需预留显存。多卡 GPU 更新和恢复仍待实测。
 - 完整监督需要原始 Base 目录下的 `depth/model.pt`、`dino_video/teacher_step_10000.pth`、`dino_video/config.yaml` 和 `playground/Pretrained_models/moge-2-vitb-normal/model.pt`。教师被冻结，按需加载，策略权重中不含教师参数。
 

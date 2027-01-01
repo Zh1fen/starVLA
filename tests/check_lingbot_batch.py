@@ -7,8 +7,7 @@ import torch
 from transformers.modeling_utils import no_init_weights
 from omegaconf import OmegaConf
 from starVLA.model.framework.VLM4A.LingBotVLA2 import LingBotVLA2
-from starVLA.dataloader.embodiment import load_embodiment
-from starVLA.dataloader.robotwin_hdf5 import RoboTwinDataset
+from starVLA.dataloader.lerobot_datasets import get_vla_dataset
 from check_lingbot_run import group
 from starVLA.training.trainer_utils.training_state import read_weights
 
@@ -22,10 +21,13 @@ def main():
     )
     parser.add_argument("--checkpoint", type=Path, help="Default to the recipe's pretrained checkpoint")
     parser.add_argument("--memory-fraction", type=float, default=1.0)
+    parser.add_argument("--cpu", action="store_true", help="在 CPU 上执行单样本前向和反向")
     args = parser.parse_args()
-    if not os.environ.get("CUDA_VISIBLE_DEVICES") or torch.cuda.device_count() != 1:
+    device = torch.device("cpu" if args.cpu else "cuda")
+    if not args.cpu and (not os.environ.get("CUDA_VISIBLE_DEVICES") or torch.cuda.device_count() != 1):
         raise RuntimeError("Select exactly one CUDA device explicitly")
-    torch.cuda.set_per_process_memory_fraction(args.memory_fraction, 0)
+    if not args.cpu:
+        torch.cuda.set_per_process_memory_fraction(args.memory_fraction, 0)
     torch.manual_seed(42)
     cfg = OmegaConf.load(args.recipe)
     cfg.framework.teacher_cpu = True
@@ -38,19 +40,11 @@ def main():
     model.load_state_dict(read_weights(source), strict=True)
     print("Strict load OK")
     data = cfg.datasets.vla_data
-    stats = load_embodiment(cfg.framework.assets, cfg.framework.get("embodiment"))["statistics"]
-    dataset = RoboTwinDataset(
-        data.data_root_dir,
-        data.data_mix.split(","),
-        data.split,
-        cfg.framework.action_horizon,
-        stats["action"],
-        future=True,
-    )
+    dataset = get_vla_dataset(data_cfg=data, seed=cfg.seed)
     batch = [dataset[0]]
     print("dataset", len(dataset))
-    model.cuda().train()
-    with torch.autocast("cuda", dtype=torch.bfloat16):
+    model.to(device).train()
+    with torch.autocast(device.type, dtype=torch.bfloat16):
         out = model(batch)
     loss = out["action_loss"]
     parts = {
@@ -67,7 +61,9 @@ def main():
     norms = {g: torch.stack(v).norm().item() for g, v in norms.items()}
     print("Gradient norms", norms)
     assert all(0 < norms[g] < float("inf") for g in ("vision", "language", "action", "moe", "aux"))
-    print("PASS one batch, no optimizer, no weight update, peak GiB", torch.cuda.max_memory_allocated() / 2**30)
+    print("PASS one batch, no optimizer, no weight update", device)
+    if not args.cpu:
+        print("peak GiB", torch.cuda.max_memory_allocated() / 2**30)
 
 
 if __name__ == "__main__":

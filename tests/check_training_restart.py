@@ -53,6 +53,7 @@ class Policy(torch.nn.Module):
 
 def run(root, name, optimizer, stop=0, resume=False, *, stateful=True, workers=0):
     cfg = OmegaConf.load("examples/simBenchmarks/Robotwin/train_files/lingbot_v2/lingbot_v2_robotwin.yaml")
+    OmegaConf.resolve(cfg)  # 替换测试模型前解析配方中的跨段引用。
     cfg.framework = {"name": "test"}
     cfg.run_id = name
     cfg.run_root_dir = str(root)

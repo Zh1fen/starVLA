@@ -24,10 +24,14 @@ framework:
 
 datasets:
   vla_data:
-    dataset_py: robotwin_hdf5
+    dataset_py: lerobot_datasets
     data_root_dir: playground/Datasets/RoboTwin
-    data_mix: click_bell
-    split: aloha-agilex_clean_50
+    data_mix: lingbot_robotwin_clean_click_bell
+    video_backend: torchvision_av
+    action_mode: abs
+    embodiment: ${framework.embodiment}
+    action_horizon: ${framework.action_horizon}
+    use_alignment: ${framework.use_alignment}
     include_state: true
     per_device_batch_size: 1
     num_workers: 0
