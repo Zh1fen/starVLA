@@ -50,6 +50,11 @@ class PickPlace(PickCubeEnv):
         self.cube.set_pose(sapien.Pose(xyz))
         self.goal_site.set_pose(sapien.Pose(TRAY))
 
+    def starvla_outcome(self):
+        return dict(rule="tray", position=self.cube.pose.p[0].tolist(), goal=list(map(float, TRAY)),
+                    grasped=bool(self.agent.is_grasping(self.cube).item()),
+                    still=bool(self.cube.is_static(lin_thresh=.025, ang_thresh=.25).item()))
+
     def evaluate(self):
         info = super().evaluate()
         delta = (self.cube.pose.p - torch.as_tensor(TRAY, device=self.device)).abs()

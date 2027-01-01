@@ -5,6 +5,7 @@ from threading import Event
 from time import perf_counter, sleep
 import numpy as np
 
+from .execution.latency import Latency, clock_kind
 from .scheduling import ActionSpec, Hold, Scheduler
 from .timing import arm_applied, inference_stats, percentiles_ms  # noqa: F401 旧统计入口
 
@@ -16,7 +17,7 @@ class Clock:
         self.hz = cfg["physics_hz"]
         self.camera = cfg["camera_hz"]
         self.control_period = self.hz // cfg["control_hz"]
-        self.realtime = cfg["mode"] != "step"
+        self.realtime = clock_kind(cfg) == "wall"
         self.wait_mode = cfg.get("clock_wait", "sleep")
         if self.wait_mode not in ("sleep", "yield", "hybrid"):
             raise ValueError("clock_wait 仅支持 sleep、yield 或 hybrid")
@@ -98,7 +99,7 @@ class InferenceWorker:
 class Actions:
     """把策略和执行器接到同一时序接口。调度器只读已经解码的目标。"""
 
-    def __init__(self, policy, cfg, layout, *, scheduler_factory=Scheduler):
+    def __init__(self, policy, cfg, layout, *, scheduler_factory=Scheduler, seed=None):
         self.policy = policy
         self.to_control = getattr(policy, "to_control", None)
         self.codec = getattr(policy, "codec", None)
@@ -107,7 +108,10 @@ class Actions:
             from .robot.action import CommandGuard
             self.guard = CommandGuard(self.codec)
         self.mode = cfg["mode"]
-        self.delay = cfg["delay_ms"]/1000
+        self.latency = Latency(cfg, cfg.get("seed", 0) if seed is None else seed)
+        self.virtual = self.latency.virtual
+        self.scheduled = None
+        self.delay = cfg.get("delay_ms", 0)/1000
         self.layout = layout
         self.hold = Hold(layout)
         self.dim = len(self.hold.value)
@@ -117,7 +121,17 @@ class Actions:
         if self.spec.action_hz != control and not self.codec and (
                 self.to_control is not None or not self.hold.keep.all()):
             raise ValueError("增量或混合指令不能跨频率重复下发，请先解码为绝对目标")
-        self.scheduler = scheduler_factory(dict(cfg, control_hz=control), self.spec)
+        space = self.codec.fmt.space if self.codec is not None else None
+        if cfg.get("strategy") in ("blend", "ensemble") and space is None:
+            robot = cfg.get("robot_spec", {})
+            if (self.to_control or not self.hold.keep.all() or robot.get("controller") != "pd_joint_pos"
+                    or self.dim != robot.get("robot", {}).get("dof", -1) + 1):
+                raise ValueError("融合要求已解码的关节或末端绝对目标，禁止混合原生增量")
+            space = "joint"
+        self.target_space = space
+        self.chunks = {} if cfg.get("benchmark") else None
+        self.scheduler = scheduler_factory(dict(cfg, control_hz=control, target_space=space), self.spec)
+        self.target = None
         self.events = []
         self.submissions = []
         self.action_index = None
@@ -134,7 +148,7 @@ class Actions:
 
     @property
     def pending(self):
-        return self.worker.pending
+        return self.scheduled if self.virtual else self.worker.pending
 
     @property
     def queue(self):
@@ -149,7 +163,7 @@ class Actions:
         self.scheduler.next_request = value
 
     def warmup(self, obs=None):
-        if self.mode == "step":
+        if self.mode == "step" or self.virtual:
             if obs is not None:
                 self.policy(obs)
         elif obs is not None:
@@ -192,6 +206,8 @@ class Actions:
 
     def accept(self, result, k):
         event = self._event(result)
+        if self.chunks is not None:
+            self.chunks[str(event["step"])] = result[1]
         event.update(accepted=k, **self.scheduler.accept(event["step"], result[1], k))
         if self.submissions and self.submissions[-1]["step"] == event["step"]:
             request = self.submissions[-1]
@@ -203,20 +219,35 @@ class Actions:
         if self.closed:
             raise RuntimeError("当前回合的执行器已经关闭")
         k = obs["step"]
-        result = self.worker.poll()
-        if result is not None:
-            self.accept(result, k)
+        if self.virtual:
+            if self.scheduled is not None and k >= self.submissions[-1]["ready_step"]:
+                self.accept(self.scheduled, k)
+                self.scheduled = None
+        else:
+            result = self.worker.poll()
+            if result is not None:
+                self.accept(result, k)
         if self.scheduler.request(k, self.pending is not None):
-            self.submissions.append(dict(step=k, submitted=perf_counter()))
-            if self.mode == "step":
+            request = self.latency.sample(k)
+            request.update(step=k, submitted=perf_counter())
+            if getattr(self.scheduler, "deferred", None) is not None:
+                request["deferred_steps"] = self.scheduler.deferred
+            self.submissions.append(request)
+            # 单个在途请求。虚拟时钟离线计算，期间不消耗仿真时间，等待期间照常推进相机和机械臂。
+            self.delay = 0. if self.virtual else request["delay_sample_ms"]/1000
+            if self.virtual and request["ready_step"] > k:
+                self.scheduled = self.infer(obs)
+            elif self.mode == "step" or self.virtual:
                 self.accept(self.infer(obs), k)
             else:
                 self.worker.begin(self.infer, obs)
         item = self.scheduler.take(k)
+        self.target = None
         if item is None:
             self.action_index = None
             return self.hold.value.copy(), -1
         action, source, self.action_index = item
+        self.target = action.copy()
         if self.guard or self.to_control is not None:
             if self.guard:
                 action = self.guard.command(action, obs["current_state"], hold=self.hold.value)
@@ -234,5 +265,7 @@ class Actions:
         self.closed = True
         self.queue.clear()
         tail = self.worker.close()
+        if self.virtual:
+            tail, self.scheduled = self.scheduled, None
         if tail is not None:
             self.submissions[-1].update(self._event(tail))

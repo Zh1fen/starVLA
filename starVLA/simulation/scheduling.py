@@ -5,6 +5,8 @@ from math import isfinite
 
 import numpy as np
 
+from .execution.buffer import ActionBuffer, Overlap
+from .execution.latency import check_latency
 from .settings import mark_sources
 
 
@@ -26,6 +28,7 @@ def validate_rates(cfg, *, check_window=True):
     if "horizon" in cfg:
         positive_int("horizon", cfg["horizon"])
     request_rate(cfg, control)
+    validate_strategy(cfg)
     if check_window and "horizon" in cfg and not cfg.get("scheduler"):
         Scheduler.validate_window(cfg, cfg["horizon"], cfg.get("action_hz", control))
 
@@ -95,49 +98,22 @@ class ActionSpec:
                     resampling="identity" if self.action_hz == control else "hold_target")
 
 
-class ActionBuffer:
-    """只保留当前块。按样本起效的第一个控制步建索引，空间上限为 H。"""
-
-    def __init__(self, spec, control_hz):
-        self.spec = spec
-        self.control = control_hz
-        self.slots = {}
-        self.origin = 0
-
-    def index(self, k):
-        # 用绝对步差计算，部分过期的一个采样周期仍可使用。
-        return (k-self.origin)*self.spec.action_hz // self.control
-
-    def tick(self, i):
-        return self.origin + (i*self.control + self.spec.action_hz-1)//self.spec.action_hz
-
-    def replace(self, chunk, source, origin, k):
-        if not 0 <= source <= origin <= k or len(chunk) != self.spec.horizon:
-            raise ValueError("动作块长度或起始步无效")
-        self.origin = origin
-        expired = min(self.index(k), len(chunk))
-        self.slots.clear()
-        for i in range(expired, len(chunk)):
-            self.slots[self.tick(i)] = chunk[i], source
-        return expired
-
-    def take(self, k):
-        i = self.index(k)
-        tick = self.tick(i)
-        # 外接执行器可能跳过若干步。键按起效顺序插入，当前仍有效的目标要保留。
-        while self.slots:
-            first = next(iter(self.slots))
-            if first >= tick:
-                break
-            del self.slots[first]
-        item = self.slots.get(tick)
-        if item is None:
-            return None
-        if self.tick(i+1) <= k+1:
-            del self.slots[tick]
-        # 同一绝对目标可能使用多次，防止自定义下发转换原地改写缓冲。
-        target, source = item
-        return target.copy(), source, i
+def validate_strategy(cfg):
+    check_latency(cfg)
+    strategy = cfg.get("strategy", "latest")
+    cadence = cfg.get("cadence", "fixed")
+    if strategy not in ("latest", "fifo", "blend", "ensemble") or cadence not in ("fixed", "adaptive"):
+        raise ValueError("未知动作策略或请求节奏")
+    if (strategy != "latest" or cadence != "fixed") and cfg["mode"] != "realtime_async":
+        raise ValueError("队列、融合与自适应请求只用于 realtime_async")
+    if cadence == "adaptive" and "inference_hz" not in cfg:
+        raise ValueError("adaptive 需要 inference_hz 作为请求上限")
+    if "blend_steps" in cfg:
+        if strategy != "blend":
+            raise ValueError("blend_steps 只用于 blend")
+        positive_int("blend_steps", cfg["blend_steps"])
+    if cfg.get("scheduler") and (cadence != "fixed" or strategy != "latest"):
+        raise ValueError("自定义调度器不能叠加内置请求或动作策略")
 
 
 class Scheduler:
@@ -146,7 +122,8 @@ class Scheduler:
     @staticmethod
     def validate_window(cfg, horizon, action_hz):
         """默认异步从请求步计时，结果最早下一控制步可见。"""
-        if cfg.get("mode") == "realtime_async" and horizon == 1 and action_hz == cfg["control_hz"]:
+        if (cfg.get("mode") == "realtime_async" and horizon == 1 and action_hz == cfg["control_hz"]
+                and cfg.get("strategy") != "fifo" and cfg.get("latency_ms") != 0):
             raise ValueError(
                 f"realtime_async 下 horizon=1 且 action_hz=control_hz={action_hz}，"
                 "下一控制步收到结果时唯一动作已过期。请使用 --mode realtime_sync 或 --mode step，"
@@ -154,7 +131,16 @@ class Scheduler:
             )
 
     def __init__(self, cfg, spec):
+        validate_strategy(cfg)
         self.mode = cfg["mode"]
+        self.strategy = cfg.get("strategy", "latest")
+        self.adaptive = cfg.get("cadence") == "adaptive"
+        self.waiting = None
+        self.parts = []
+        self.deferred = None
+        self.mix = None
+        if self.strategy in ("blend", "ensemble"):
+            self.mix = Overlap(self.strategy, cfg.get("blend_steps", 4), cfg.get("target_space") == "eef")
         self.control = positive_int("control_hz", cfg["control_hz"])
         self.validate_window(cfg, spec.horizon, spec.action_hz)
         self.buffer = ActionBuffer(spec, self.control)
@@ -165,9 +151,22 @@ class Scheduler:
         self._slot = 0
         self._accepted = None
 
+    def _promote(self, k):
+        if self.waiting is not None and k >= self.waiting.origin:
+            self.buffer, self.waiting = self.waiting, None
+
     def request(self, k, busy):
+        self._promote(k)
         if k < self.next_request:
             return False
+        if self.adaptive:
+            # 限制两次提交的最短间隔。阻塞期间合并为一个到期请求，释放时取最新观测。
+            if busy or self.waiting is not None:
+                return False
+            self.deferred = k-self.next_request
+            p, q = self.rate.numerator, self.rate.denominator
+            self.next_request = k + (q+p-1)//p
+            return True
         if self.rate is not None:
             # 第 n 个请求在 ceil(n * control_hz / inference_hz) 发出。
             p, q = self.rate.numerator, self.rate.denominator
@@ -182,10 +181,11 @@ class Scheduler:
                 return False
             # 同步模式收到新块的当步必须先执行 A0，不能再次清空它。
             conflict = self.mode == "realtime_sync" and self._accepted == k
-            if busy or conflict:
-                self.missed.append(dict(step=k, slot=slot, reason="busy" if busy else "first_action"))
+            if busy or conflict or self.waiting is not None:
+                reason = "busy" if busy else "first_action" if conflict else "queued"
+                self.missed.append(dict(step=k, slot=slot, reason=reason))
                 return False
-        if busy:
+        if busy or self.waiting is not None:
             return False
         if self.mode == "realtime_sync":
             self.buffer.slots.clear()
@@ -193,14 +193,33 @@ class Scheduler:
 
     def accept(self, source, chunk, k):
         origin = source if self.mode == "realtime_async" else k
-        expired = self.buffer.replace(chunk, source, origin, k)
+        if self.strategy == "fifo":
+            # 只预取一整块。每一块都从 A0 执行，不让连续到达的预测无界积压。
+            self._promote(k)
+            if self.waiting is not None:
+                raise RuntimeError("FIFO 预取位置已满")
+            end = self.buffer.tick(self.buffer.spec.horizon) if self.buffer.slots else k
+            origin = max(k, end)
+            self.waiting = ActionBuffer(self.buffer.spec, self.control)
+            expired = self.waiting.replace(chunk, source, origin, origin)
+            self._promote(k)
+        else:
+            if self.mix:
+                self.mix.remember(self.buffer, k)
+                self.buffer = ActionBuffer(self.buffer.spec, self.control)
+            expired = self.buffer.replace(chunk, source, origin, k)
         self._accepted = k
         if self.rate is None:
             self.next_request = origin+self.refresh
         return dict(origin=origin, expired=expired)
 
     def take(self, k):
-        return self.buffer.take(k)
+        self._promote(k)
+        self.parts = []
+        item = self.buffer.take(k)
+        if item is not None and self.mix:
+            item, self.parts = self.mix.combine(k, item)
+        return item
 
 
 class Hold:

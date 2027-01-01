@@ -193,7 +193,8 @@ class Trajectories:
                     "inference_hz", "action_hz", "timing_sources", "action_spec", "scheduler",
                     "operation", "config_sources", "model_name", "observation_source", "timing_origin",
                     "config_file", "config_overrides", "runtime_versions", "parallel", "select_from", "data_version",
-                    "sampling_seed", "origin_digest"):
+                    "sampling_seed", "origin_digest", "benchmark", "strategy", "cadence", "blend_steps",
+                    "latency_ms", "jitter_ms"):
             cfg.pop(key, None)
         if self.native and not self.recorded:
             kwargs = dict(self.env_info.get("env_kwargs") or {})

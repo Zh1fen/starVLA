@@ -1,12 +1,15 @@
 """整回合示范和在线控制共用录制器、回放检查与 LeRobot 输出。"""
+from hashlib import sha256
 import json
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from functools import partial
 from time import monotonic
 
 import numpy as np
 
 from .. import maniskill as ms, recorder
+from ..execution.latency import clock_kind
+from ..evaluation import protocol
 from ..evaluator import run_episode, video
 from ..data.provenance import action_id, dataset_meta, lineage
 from ..policy import load_policy
@@ -119,18 +122,42 @@ def _checked_spec(controller, cfg, scheduler_factory):
     return spec
 
 
+@contextmanager
+def evaluation_session(cfg, make, checkpoint):
+    """整套对照只装载一次模型和渲染进程。各组只覆盖调度参数，每回合重置场景与策略。"""
+    with ExitStack() as stack:
+        env = stack.enter_context(closing(make(cfg)))
+        ms.configure(env, cfg)
+        policy = load_policy(checkpoint, cfg) if checkpoint else None
+        camera = stack.enter_context(closing(Camera(partial(Replica, make), cfg)))
+
+        def evaluate(settings, out, identity):
+            camera.blocking = clock_kind(settings) != "wall"
+            run_series(settings, make, out, checkpoint=checkpoint, identity=identity, session=(env, policy, camera))
+
+        yield evaluate
+
+
 def run_series(cfg, make, out, *, source=None, record=False, dataset=None, checkpoint=None,
-               scheduler_factory=Scheduler, partition=False):
+               scheduler_factory=Scheduler, partition=False, identity=None, session=None):
     """评测、在线采集和离线回放共用同一时钟及渲染器。HDF5 写入不占用实时控制周期。"""
     results = []
+    if identity is None and cfg.get("operation") == "evaluate" and not (source or record or dataset):
+        identity = protocol.run_identity(cfg, checkpoint)
+    protocol_id = None
     with ExitStack() as stack:
-        env = make(cfg)
-        owner = stack.enter_context(ExitStack())
-        owner.callback(env.close)
-        ms.configure(env, cfg)
-        if source and source.recorded:
-            ms.check_interface(source.recorded, cfg, replay=True)
-        policy = load_policy(checkpoint, cfg) if checkpoint else None
+        if session is None:
+            env = make(cfg)
+            owner = stack.enter_context(ExitStack())
+            owner.callback(env.close)
+            ms.configure(env, cfg)
+            if source and source.recorded:
+                ms.check_interface(source.recorded, cfg, replay=True)
+            policy = load_policy(checkpoint, cfg) if checkpoint else None
+        else:
+            if source or dataset or record:
+                raise ValueError("共享评测资源不能用于录制或回放")
+            env, policy, camera = session
         raw = stack.enter_context(source.open()) if source else None
         recording = add = None
         for i in range(cfg["episodes"]):
@@ -155,9 +182,11 @@ def run_series(cfg, make, out, *, source=None, record=False, dataset=None, check
                 origin = "checkpoint" if checkpoint else "policy" if hasattr(controller, "action_spec") else None
                 spec.bind(cfg, origin)
                 settings.update({key: cfg[key] for key in ("horizon", "action_hz", "action_spec", "timing_sources")})
-                (out/"config.json").write_text(json.dumps(
-                    dict(cfg, checkpoint=checkpoint, dataset=dataset, replay=source.path if source else None),
-                    default=str, indent=2))
+                resolved = dict(cfg, checkpoint=str(checkpoint) if checkpoint else None,
+                                dataset=str(dataset) if dataset else None, replay=str(source.path) if source else None)
+                (out/"config.json").write_text(json.dumps(resolved, default=str, indent=2))
+                if identity is not None:
+                    protocol_id = protocol.bind(out, resolved, identity, controller, env)
                 add = stack.enter_context(recorder.dataset_writer(
                     dataset, dataset_meta(cfg, "replay" if source else "online")))
                 if not source and (record or dataset is not None):
@@ -168,14 +197,24 @@ def run_series(cfg, make, out, *, source=None, record=False, dataset=None, check
                     recording = native_recorder(env, stage, kind=kind, description=desc)
                     owner.pop_all()
                     stack.callback(recording.close)
-                camera = stack.enter_context(closing(Camera(partial(Replica, make), cfg)))
+                if session is None:
+                    camera = stack.enter_context(closing(Camera(partial(Replica, make), cfg)))
             if recording and _source_type(controller, cfg, checkpoint) != kind:
                 raise ValueError("同一原生录制内的示范来源发生变化")
             if recording or source:
                 ms.check_base(env, cfg)
                 initial = env.get_state().cpu().numpy().copy()
+            if protocol_id:
+                initial_hash = sha256(env.get_state().cpu().numpy().tobytes()).hexdigest()
             stats, trace, frames = run_episode(adapter, camera, settings, controller, seed,
                                                warmup=policy is not None, scheduler_factory=scheduler_factory)
+            if protocol_id:
+                trace.update(protocol_id=protocol_id, initial_state_sha256=initial_hash)
+                if hasattr(controller, "plan") and not cfg.get("fixed_steps"):
+                    trace["episode"]["plan_steps"] = len(controller.plan)
+                outcome = getattr(env, "starvla_outcome", None)
+                if outcome:
+                    trace["outcome"] = outcome()
             if source:
                 index = row["episode_id"]
                 origin = lineage(source, row, raw[f"traj_{index}/actions"] if source.native else ep.actions)
@@ -206,6 +245,8 @@ def run_series(cfg, make, out, *, source=None, record=False, dataset=None, check
             if add and stats.get("replay_success"):
                 stats["episode_index"] = add(frames, trace, stats)
             _report(out, cfg, results, stats, trace, frames)
+        if protocol_id:
+            protocol.save(out/"finish.json", dict(hardware=protocol.workload(), completed=len(results)))
         if recording:
             count = sum(item["replay_success"] for item in results)
             (stage/"record.json").write_text(json.dumps(dict(cfg=cfg, saved=count, data_version=1), indent=2))

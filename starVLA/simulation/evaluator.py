@@ -6,7 +6,9 @@ import numpy as np
 
 from .environment import SimulationEnv
 from .runtime import Actions, Clock
-from .timing import arm_applied, inference_stats, request_stats, realtime_stats, percentiles_ms
+from .timing import request_status
+from .evaluation.metrics import summarize
+from .execution.latency import clock_kind
 from .scheduling import Scheduler
 
 
@@ -19,7 +21,7 @@ def run_episode(env: SimulationEnv, camera, cfg, policy, seed, warmup=False, *, 
         raise ValueError(f"未知观测对齐方式 {alignment}")
     reset = dict(seed=seed, options=cfg.get("reset_options"))
     frames, controls = [], []
-    with closing(Actions(policy, cfg, env.action_layout(), scheduler_factory=scheduler_factory)) as actions:
+    with closing(Actions(policy, cfg, env.action_layout(), scheduler_factory=scheduler_factory, seed=seed)) as actions:
         initial = camera.reset(env, reset)
         # 只有声明了无副作用预热接口的模型才预热，避免消耗脚本的第一步。
         if warmup and getattr(policy, "supports_warmup", False):
@@ -49,7 +51,11 @@ def run_episode(env: SimulationEnv, camera, cfg, policy, seed, warmup=False, *, 
                                      frame_tick=obs["tick"], source=source, state_tick=obs["state_tick"],
                                      action_index=actions.action_index,
                                      observed=t, issued=issued, applied=clock.applied, end=end,
-                                     terminated=result.terminated, truncated=result.truncated))
+                                     success=result.success, terminated=result.terminated, truncated=result.truncated))
+                if actions.target is not None:
+                    controls[-1]["target"] = actions.target.tolist()
+                if getattr(actions.scheduler, "parts", None):
+                    controls[-1]["mix"] = actions.scheduler.parts
                 if guard:
                     controls[-1].update(guard=guard.events.copy(), arm_rejected=guard.rejected)
                 if result.done and cfg.get("stop_on_done", True):
@@ -58,37 +64,29 @@ def run_episode(env: SimulationEnv, camera, cfg, policy, seed, warmup=False, *, 
         cpu_control, cpu_process = thread_time()-thread_start, process_time()-cpu_start
     camera.receive(True)
     success = result.success if result.success is not None else env.success()
-    sim_seconds = clock.ticks / clock.hz
-    stats = dict(seed=seed, success=success, terminated=result.terminated, truncated=result.truncated,
-                 step_budget=cfg["steps"], steps=len(frames),
-                 sim_seconds=sim_seconds, wall_seconds=elapsed,
-                 rtf=sim_seconds/elapsed, physics_overruns=clock.overruns,
-                 frames=len(camera.events), dropped=camera.dropped,
-                 holds=sum(row["source"] < 0 for row in controls),
-                 control_overruns=None, cpu_control_s=cpu_control, cpu_process_s=cpu_process,
-                 action_spec=actions.spec.metadata(cfg["control_hz"]),
-                 scheduler=type(actions.scheduler).__qualname__, warmup=bool(warmup and getattr(
-                     policy, "supports_warmup", False)))
-    if guard:
-        stats["action_guard"] = dict(guard.counts)
-        stats["arm_rejections"] = sum(row["arm_rejected"] for row in controls)
-        stats["accepted_arm_targets"] = sum(arm_applied(row) for row in controls)
-        stats["gripper_only_steps"] = sum(row["source"] >= 0 and row["arm_rejected"] for row in controls)
-    stats.update(unaccepted=actions.requests-len(actions.events),
-                 **inference_stats(actions.events, controls),
-                 **request_stats(actions.submissions, actions.missed, controls, sim_seconds, end))
-    if clock.realtime:
-        stats.update(realtime_stats(clock, controls, frames, camera.events))
-    if camera.events:
-        stats["rgb_readback"] = camera.events[0].get("readback", "native")
-        stats["camera_requests"] = len(camera.events)+camera.dropped
-    if len(camera.events) > 1:
-        stats["render_ms"] = percentiles_ms([r["rendered"]-r["captured"] for r in camera.events[1:]])
-        stats["camera_ms"] = percentiles_ms([r["available"]-r["captured"] for r in camera.events[1:]])
-    trace = dict(start=clock.start, camera=camera.events, skipped_frames=camera.skipped,
+    controls[-1]["success"] = success
+    for row, (obs, command) in zip(controls, frames, strict=True):
+        row.update(state=np.asarray(obs["current_state"]).tolist(), command=np.asarray(command).tolist())
+    for req in actions.submissions:
+        req["status"] = request_status(req, len(controls), end)
+    spec = cfg.get("robot_spec", {})
+    episode = dict(version=1, seed=seed, step_budget=cfg["steps"], ticks=clock.ticks,
+                   clock=clock_kind(cfg), clock_wait=clock.wait_mode, control_hz=cfg["control_hz"],
+                   physics_hz=cfg["physics_hz"], action_spec=actions.spec.metadata(cfg["control_hz"]),
+                   arm_dof=spec.get("robot", {}).get("dof"), joint_commands=spec.get("controller")=="pd_joint_pos",
+                   guard_counts=dict(guard.counts) if guard else {}, cpu_control_s=cpu_control,
+                   cpu_process_s=cpu_process, scheduler=type(actions.scheduler).__qualname__,
+                   warmup=bool(warmup and getattr(policy, "supports_warmup", False)))
+    trace = dict(episode=episode, start=clock.start, camera=camera.events, skipped_frames=camera.skipped,
                  physics=dict(started=clock.started, ended=clock.ended),
-                 requests=actions.submissions, missed=actions.missed, inference=actions.events, control=controls)
-    return stats, trace, frames
+                 requests=actions.submissions, missed=actions.missed, inference=actions.events,
+                 control=controls, final_state=np.asarray(env.observe()).tolist())
+    if actions.chunks is not None:
+        # 保留接收时已解码的目标。控制环只收引用，序列化在回合结束后进行。
+        trace["decoded_chunks"] = {key: block.tolist() for key, block in actions.chunks.items()}
+        episode.update(target_space=actions.target_space, hold_keep=actions.hold.keep.tolist(),
+                       neutral=np.asarray(actions.layout["neutral"], dtype=np.float32).tolist())
+    return summarize(trace), trace, frames
 
 
 def video(path, frames, fps):

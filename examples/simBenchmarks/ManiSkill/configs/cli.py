@@ -4,11 +4,12 @@ from pathlib import Path
 
 from starVLA.simulation import maniskill as ms
 from starVLA.simulation.maniskill.trajectory import Trajectories
-from starVLA.simulation.scheduling import validate_rates
+from starVLA.simulation.scheduling import validate_rates, validate_strategy
 from starVLA.simulation.settings import mark_sources
 
 from . import DEFAULT_CONFIG, config_path, resolve_config
 
+EXEC_OPTIONS = ("latency_ms", "jitter_ms", "cadence", "strategy", "blend_steps")
 EXPERT_OPTIONS = ("per_cell", "attempts", "teleop_port", "teleop_input")
 
 
@@ -54,6 +55,9 @@ def build_parser():
                         help="LeRobot v3 扩展字段或官方 RGB + qpos 配方")
     group = parser.add_argument_group("模型评测与选择")
     group.add_argument("--checkpoint", type=Path)
+    group.add_argument("--benchmark", type=Path, help="按版本化 YAML 在相同种子下对比执行策略")
+    group.add_argument("--selection-dir", type=Path, help="绑定 --select-from 的输出目录，检查权重与种子隔离")
+    group.add_argument("--audit", type=Path, help="仅用原始日志独立重算一次评测或整组对照")
     group.add_argument("--select-from", type=Path, help="只在验证场景上选择闭环成功率最高的检查点")
     group.add_argument("--policy", help="逐步策略或整回合专家，--list 列出注册项")
     group.add_argument("--scheduler", help="显式指定调度器类，格式为 package.module:ClassName")
@@ -65,7 +69,12 @@ def build_parser():
     group.add_argument("--horizon", type=int, help="每个动作块的样本数，加载模型时与权重核对")
     group.add_argument("--refresh", type=int, help="每隔若干控制步刷新一次，与 --inference-hz 互斥")
     group.add_argument("--inference-hz", type=float, help="按仿真时间请求推理，不能与 refresh 共用")
-    group.add_argument("--delay-ms", type=int)
+    group.add_argument("--delay-ms", type=int, help="真实模型计算前额外等待的毫秒数")
+    group.add_argument("--latency-ms", type=float, help="用虚拟时钟指定总延迟，0 表示当步可用")
+    group.add_argument("--jitter-ms", type=float, help="围绕额外或总延迟独立均匀采样的半宽")
+    group.add_argument("--cadence", choices=["fixed", "adaptive"], help="固定时刻或到期后空闲即提交")
+    group.add_argument("--strategy", choices=["latest", "fifo", "blend", "ensemble"])
+    group.add_argument("--blend-steps", type=int, help="分配给新旧轨迹过渡的控制步数，默认 4")
     group.add_argument("--clock-wait", choices=["sleep", "yield", "hybrid"],
                         help="实时等待方式，hybrid 在控制周期后半段让出时间片，yield 会额外占用 CPU")
     group.add_argument("--rgb-readback", choices=["auto", "native", "host"],
@@ -82,16 +91,28 @@ def _overrides(args, parser, raw):
     if not isinstance(raw, dict):
         parser.error("任务 YAML 顶层必须是键值表")
     protected = {"timing_sources", "config_sources", "config_overrides", "runtime_versions", "operation",
-                 "checkpoint", "select_from", "replay", "collect", "merge", "record", "native_rates", "parallel"}
+                 "checkpoint", "select_from", "replay", "collect", "merge", "record", "native_rates", "parallel", "benchmark", "selection_dir", "audit"}
     if args.checkpoint or args.select_from:
         protected.difference_update({"checkpoint", "select_from"})
     if protected & raw.keys():
         parser.error(f"任务 YAML 不接受运行时字段或操作参数 {sorted(protected & raw.keys())}")
-    option_names = ("env_id", "robot", "policy", "control", "mode", "alignment", "episodes", "seed", "scheduler",
+    option_names = (*EXEC_OPTIONS, "env_id", "robot", "policy", "control", "mode", "alignment", "episodes", "seed", "scheduler",
                     "steps", "delay_ms", "refresh", "inference_hz", "action_hz", "control_hz", "horizon",
                     "video", "modules", "rgb_readback", "clock_wait",
                     "instruction", "per_cell", "attempts", "teleop_input", "teleop_port", "size", "camera_hz")
     overrides = {k: vars(args)[k] for k in option_names if vars(args)[k] is not None}
+    if args.selection_dir and not (args.benchmark and args.checkpoint):
+        parser.error("--selection-dir 与 --benchmark 和 --checkpoint 一起使用")
+    if args.benchmark:
+        if (args.inspect or args.replay or args.collect or args.select_from or args.parallel or args.record
+                or args.target_control or args.replay_engine != "starvla" or args.scheduler or raw.get("scheduler")):
+            parser.error("--benchmark 仅用于内置调度器的独立评测")
+        if (any(k in overrides for k in (*EXEC_OPTIONS, "delay_ms", "mode", "inference_hz", "refresh"))
+                or any(k in raw for k in EXEC_OPTIONS) or raw.get("delay_ms")):
+            parser.error("对照组的延迟、执行方式和时钟请在 --benchmark 文件中定义")
+    if any(k in overrides or k in raw for k in EXEC_OPTIONS) and (
+            args.replay or args.parallel or args.select_from or args.target_control or args.dataset_format == "maniskill"):
+        parser.error("执行策略和延迟参数不能用于轨迹回放、并行录制、转换或权重筛选")
     if args.robot and "," in args.robot:
         overrides["robot"] = args.robot.split(",")
     if args.output and (args.output.exists() or args.output.is_symlink()):
@@ -199,7 +220,7 @@ def _bind_policy(args, parser, cfg, source, raw, overrides):
     if cfg.get("attempts") is not None and not solver:
         parser.error("--attempts 只用于整回合专家")
     if solver:
-        if any(k in cfg for k in ("inference_hz", "action_hz", "scheduler")) or any(
+        if any(k in cfg for k in (*EXEC_OPTIONS, "inference_hz", "action_hz", "scheduler")) or any(
                 k in overrides or k in raw for k in ("horizon", "refresh")):
             parser.error("整回合专家自行推进环境，不使用模型时序参数")
         if (overrides.get("mode", raw.get("mode", "step")) != "step"
@@ -222,6 +243,10 @@ def _validate_clock(args, parser, cfg):
         parser.error("种子必须是非负的 32 位整数")
     if cfg["mode"] not in {"step", "realtime_sync", "realtime_async"}:
         parser.error("未知执行模式")
+    try:
+        validate_strategy(cfg)
+    except ValueError as exc:
+        parser.error(str(exc))
     scripted = cfg["policy"] in ("random", "hold", "pick", "push", "table")
     if not cfg.get("native_rates"):
         try:
@@ -254,9 +279,9 @@ def _operation(args, parser, cfg, source):
     options = cfg.get("reset_options", {})
     if not isinstance(options, dict) or type(options.get("reconfigure", False)) is not bool:
         parser.error("reset_options 必须是映射，reconfigure 必须是布尔值")
-    if args.select_from and options.get("reconfigure") is False:
+    if (args.benchmark or args.select_from) and options.get("reconfigure") is False:
         parser.error("同种子筛选要求逐回合重建场景，不能关闭 reconfigure")
-    if (args.select_from or args.checkpoint) and "reconfigure" not in options:
+    if (args.benchmark or args.select_from or args.checkpoint) and "reconfigure" not in options:
         if "reset_options" in cfg:
             cfg["config_overrides"]["reset_options"] = dict(value=options, source="yaml")
         cfg["reset_options"] = dict(options, reconfigure=True)

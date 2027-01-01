@@ -52,11 +52,17 @@ def load_scheduler(path):
 
 
 def main(argv=None):
-    from .experts.official import needs_planner, run_planner
-    from .tasks import make
-
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.audit:
+        from starVLA.simulation.evaluation.benchmark import audit
+        if any(v != parser.get_default(k) for k, v in vars(args).items() if k != "audit"):
+            parser.error("--audit 只读取已有目录，不能添加运行参数")
+        print(json.dumps(audit(args.audit), indent=2, ensure_ascii=False))
+        return
+
+    from .experts.official import needs_planner, run_planner
+    from .tasks import make
     if args.merge:
         if not args.output or len(args.merge) < 2 or any(
                 value != parser.get_default(key) for key, value in vars(args).items() if key not in {"merge", "output"}):
@@ -104,11 +110,17 @@ def main(argv=None):
         raise FileNotFoundError(args.checkpoint)
     if args.select_from and not (args.select_from/"validation.jsonl").is_file():
         raise FileNotFoundError(args.select_from/"validation.jsonl")
+    if args.benchmark:
+        from starVLA.simulation.evaluation.benchmark import prepare_plan, run_plan
+        plan = prepare_plan(args.benchmark, cfg, args.checkpoint, args.selection_dir)
     run_id = strftime("maniskill_%Y%m%d_%H%M%S_") + uuid4().hex[:6]
     out = args.output or Path("playground/Checkpoints/experiments") / run_id
     out.mkdir(parents=True, exist_ok=False)
     print("输出", out, flush=True)
     (out/"config.json").write_text(json.dumps(cfg, indent=2))
+    if args.benchmark:
+        from starVLA.simulation.maniskill.collection import evaluation_session
+        return run_plan(plan, cfg, out, evaluation_session, make, args.checkpoint)
     if cfg.get("parallel", 1) > 1:
         from starVLA.simulation.maniskill.parallel import parallel_record
         return parallel_record(cfg, make, out)

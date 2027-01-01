@@ -34,19 +34,23 @@ def inference_stats(events, controls):
     return stats
 
 
+def request_status(q, steps, end):
+    if "accepted" in q:
+        return "accepted"
+    if "ready_step" in q:
+        return "late" if q["ready_step"] > steps else "unused"
+    if "end" not in q:
+        return "cancelled"
+    return "late" if q["end"] > end else "unused"
+
+
 def request_stats(requests, missed, controls, seconds, end):
-    """按控制环结束的时刻结算，之后才返回的计算不算本回合已完成。"""
-    completed = [q for q in requests if q.get("end", np.inf) <= end]
-    for q in requests:
-        if "accepted" in q:
-            q["status"] = "accepted"
-        elif "end" not in q:
-            q["status"] = "cancelled"
-        else:
-            q["status"] = "late" if q["end"] > end else "unused"
+    """结束边界上刚完成、尚未被控制环取走的结果单列。"""
+    completed = [q for q in requests if request_status(q, len(controls), end) in ("accepted", "unused")]
     applied = {r["source"] for r in controls if arm_applied(r)}
     stats = dict(request_slots=len(requests)+len(missed), requests=len(requests), missed_requests=len(missed),
                  completed_requests=len(completed), inflight_at_end=len(requests)-len(completed),
+                 completed_unused=len(completed)-sum("accepted" in r for r in requests),
                  requested_hz=len(requests)/seconds, completed_hz=len(completed)/seconds,
                  applied_hz=len(applied)/seconds)
     if completed:
@@ -56,27 +60,28 @@ def request_stats(requests, missed, controls, seconds, end):
     return stats
 
 
-def realtime_stats(clock, controls, frames, events):
-    hz = clock.hz // clock.control_period
-    due = clock.start+np.arange(len(controls))/hz
+def realtime_stats(trace):
+    episode, controls, events = trace["episode"], trace["control"], trace["camera"]
+    hz, physics = episode["control_hz"], episode["physics_hz"]
+    start = trace["start"]
+    starts, ends = trace["physics"]["started"], trace["physics"]["ended"]
+    physical = np.array(ends)-(start+np.arange(1, len(ends)+1)/physics)
+    due = start+np.arange(len(controls))/hz
     applied = np.array([r["applied"] for r in controls])
-    deadline = clock.start+np.arange(1, len(controls)+1)/hz
+    deadline = start+np.arange(1, len(controls)+1)/hz
     late = np.array([r["end"] for r in controls])-deadline
-    stats = dict(clock_wait=clock.wait_mode, physics_overruns=clock.overruns,
+    stats = dict(clock_wait=episode["clock_wait"], physics_overruns=int(np.count_nonzero(physical > 0)),
+                 physics_overrun_fraction=float(np.mean(physical > 0)),
+                 control_overrun_fraction=float(np.mean(late > 0)),
                  control_overruns=int(np.count_nonzero(late > 0)),
                  control_late_ms=percentiles_ms(late.clip(0.)),
                  action_late_ms=percentiles_ms((applied-due).clip(0.)),
-                 physics_late_ms=percentiles_ms(np.asarray(clock.lateness_ms)/1000))
-    if len(clock.started) > 1:
-        stats["physics_interval_ms"] = percentiles_ms(np.diff(clock.started))
-        stats["physics_compute_ms"] = percentiles_ms(np.subtract(clock.ended, clock.started))
+                 physics_late_ms=percentiles_ms(physical.clip(0.)))
+    if len(starts) > 1:
+        stats["physics_interval_ms"] = percentiles_ms(np.diff(starts))
+        stats["physics_compute_ms"] = percentiles_ms(np.subtract(ends, starts))
     if len(applied) > 1:
         stats["control_interval_ms"] = percentiles_ms(np.diff(applied))
     if len(events) > 1:
         stats["camera_interval_ms"] = percentiles_ms(np.diff([r["captured"] for r in events]))
-    stats["image_age_ms"] = percentiles_ms([r["observed"]-obs["captured"]
-                                             for r, (obs, _) in zip(controls, frames, strict=True)])
-    ages = [r["applied"]-frames[r["source"]][0]["captured"] for r in controls if arm_applied(r)]
-    if ages:
-        stats["action_image_age_ms"] = percentiles_ms(ages)
     return stats

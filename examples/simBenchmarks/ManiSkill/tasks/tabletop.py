@@ -130,6 +130,14 @@ class Tabletop(PickCubeEnv):
         return dict(success=success, is_grasped=grasped, is_obj_placed=on_goal,
                     is_robot_static=self.agent.is_static(.2))
 
+    def starvla_outcome(self):
+        """评测用原始判定量。只在控制环结束后读取，不送给策略。"""
+        return dict(rule="tabletop", objective=self.objective, position=self.cube.pose.p[0].tolist(),
+                    goal=self.goal_site.pose.p[0].tolist(), tolerance=self.tolerance,
+                    grasped=bool(self.agent.is_grasping(self.cube).item()),
+                    still=bool(self.cube.is_static(lin_thresh=.025, ang_thresh=.25).item()),
+                    lifted=bool(self.was_lifted.item()))
+
     def _after_simulation_step(self):
         super()._after_simulation_step()
         if self.objective == "push":

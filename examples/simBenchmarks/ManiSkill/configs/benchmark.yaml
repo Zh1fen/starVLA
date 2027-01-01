@@ -1,0 +1,30 @@
+# 只改动作执行与延迟。任务、机器人、模型、种子和相机沿用 run 的参数。
+version: 1
+cases:
+  # 复用 Phase 4.1 的整块执行口径，仅适用于 H=24 的这两份模型。
+  - {name: reference, mode: step, refresh: 24}
+  # 同频步进与零延迟异步应给出相同的动作序列。
+  - {name: step, mode: step, inference_hz: 5}
+  - {name: zero, mode: realtime_async, inference_hz: 5, latency_ms: 0}
+  # 有重叠区的对照，主机耗时不计入仿真时钟。
+  - {name: sync100, mode: realtime_sync, inference_hz: 5, latency_ms: 100}
+  - {name: latest100, mode: realtime_async, inference_hz: 5, latency_ms: 100}
+  - {name: fifo100, mode: realtime_async, inference_hz: 5, latency_ms: 100, strategy: fifo}
+  - {name: blend100, mode: realtime_async, inference_hz: 5, latency_ms: 100, strategy: blend, blend_steps: 4}
+  - {name: ensemble100, mode: realtime_async, inference_hz: 5, latency_ms: 100, strategy: ensemble}
+  # 5 Hz 请求间隔为 200 ms，延迟超过该值时比较固定与自适应节奏。
+  - {name: sync240, mode: realtime_sync, inference_hz: 5, latency_ms: 240}
+  - {name: latest240, mode: realtime_async, inference_hz: 5, latency_ms: 240}
+  - {name: adaptive240, mode: realtime_async, inference_hz: 5, latency_ms: 240, cadence: adaptive}
+  - {name: sync_jitter, mode: realtime_sync, inference_hz: 5, latency_ms: 200, jitter_ms: 80}
+  - {name: jitter, mode: realtime_async, inference_hz: 5, latency_ms: 200, jitter_ms: 80}
+  - {name: jitter_adaptive, mode: realtime_async, inference_hz: 5, latency_ms: 200, jitter_ms: 80, cadence: adaptive}
+  # 24 个 50 Hz 动作只能覆盖 480 ms。此组应整块过期。
+  - {name: sync520, mode: realtime_sync, inference_hz: 5, latency_ms: 520}
+  - {name: expired, mode: realtime_async, inference_hz: 5, latency_ms: 520}
+  # 以下条件使用真实墙钟，delay_ms 额外叠加在模型计算时间上。
+  - {name: wall_sync, mode: realtime_sync, inference_hz: 5}
+  - {name: wall_async, mode: realtime_async, inference_hz: 5}
+  - {name: wall_sync60, mode: realtime_sync, inference_hz: 5, delay_ms: 60}
+  - {name: wall_async60, mode: realtime_async, inference_hz: 5, delay_ms: 60}
+  - {name: wall_adaptive60, mode: realtime_async, inference_hz: 5, delay_ms: 60, cadence: adaptive}

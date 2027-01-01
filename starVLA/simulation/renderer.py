@@ -51,7 +51,8 @@ class Camera:
         size = cfg["size"]
         if not cfg.get("cameras") or size < 1:
             raise ValueError("需提供相机布局和正的图像尺寸")
-        self.blocking = cfg["mode"] == "step"
+        from .execution.latency import clock_kind
+        self.blocking = clock_kind(cfg) != "wall"
         self.timeout = float(cfg.get("render_timeout_s", 120))
         if not np.isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError("render_timeout_s 必须是正数")
