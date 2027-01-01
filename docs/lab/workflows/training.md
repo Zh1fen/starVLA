@@ -18,6 +18,24 @@ CUDA_VISIBLE_DEVICES="" PYTHONPATH=. python -m torch.distributed.run --standalon
   --nproc_per_node=2 tests/check_training_restart.py
 ```
 
+## 按空闲显存自动启动单卡任务
+
+[wait_for_gpu.py](../../../tools/wait_for_gpu.py) 适用于 Linux，使用 Python 标准库和 `nvidia-smi`。每次提交一条命令。工具只在显存达标后启动一次，训练或评测参数由后面的原始命令决定。多份提交共用一张卡时，同一网络命名空间内通过本工具启动的任务互斥，不保证先来先运行。其他进程仍可能抢占显存。
+
+在计算节点先开独立的 `tmux new -s starvla_wait`。按[环境页](../infrastructure.md)在该窗格挂载、核对并激活环境。下面的例子仅打印卡号，验证后把 `--` 后的命令换成训练或评测命令。这里假设已经进入仓库根目录。
+
+```bash
+python tools/wait_for_gpu.py --gpu 0 --min-free-gib 60 --interval 30 --checks 3 \
+  --require starVLA/training/train_starvla.py -- \
+  python -c 'import os; print(os.environ["CUDA_VISIBLE_DEVICES"])'
+```
+
+- `--gpu` 使用 `nvidia-smi` 的物理卡号。工具按 UUID 设置子进程的 `CUDA_VISIBLE_DEVICES`，单卡任务内部使用 `cuda:0`。子命令不要重新指定可见卡，也不要放到后台。
+- 每 30 秒查询一次，连续 3 次空闲显存至少 60 GiB 后加锁并立即复查。显存回落则重新计数。阈值要根据具体任务的峰值显存和余量设置。
+- 可以重复传入 `--require 路径`。A100 还应在 `--` 前加 `--mount "$H200_ROOT" h200-storage:/data`。开始等待和即将执行时都会检查。路径、挂载或查询异常时退出。子命令失败或被杀后不会自动重试。
+- 正式训练先按下节创建唯一的 `$run`。排队参数加 `--cancel-file "$run/CANCEL"`，在整个命令末尾加 `2>&1 | tee "$run/train.log"`，并打开 `set -o pipefail`。用 `Ctrl+B` 后按 `D` 离开，重新连接用 `tmux attach -t starvla_wait`。等待中执行 `touch "$run/CANCEL"` 可取消，已经启动的训练不受该文件影响。
+- 维护工具时在仓库根目录运行 `python -m unittest discover -s tests -p test_wait_for_gpu.py -v`，无需 GPU 或模型权重。
+
 ## 新训练 · QwenGR00T + Qwen3-VL-2B + LIBERO
 
 按[环境页](../infrastructure.md)激活训练环境，使用[官方示例 YAML](../../../examples/simBenchmarks/LIBERO/train_files/starvla_cotrain_libero.yaml)。下例为单卡全量微调，SDPA，单卡 batch 4，梯度累积 4，有效 batch 16。`--trainer.freeze_modules '""'` 传入空字符串，取消示例默认的 VLM 冻结。`train_starvla.py` 读取四套 LIBERO 轨迹。混合 COCO 需要 `train_starvla_cotrain.py` 和对应的数据，可用资源见[环境页](../infrastructure.md)。训练里的 `eval_interval` 记录动作误差，仿真成功率见[评测页](evaluation.md)。
