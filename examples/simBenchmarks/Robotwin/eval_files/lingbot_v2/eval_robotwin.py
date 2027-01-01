@@ -22,35 +22,105 @@ CONTACT_ASSETS = {
 MAX_DEPENETRATION_M_S = 0.5
 
 
+# Only dynamic props built from RoboTwin's convex meshes. The robot, articulated
+# objects, table, pads, and randomly added distractors retain their original inertia.
+INERTIA_ASSETS = {
+    **CONTACT_ASSETS,
+    "beat_block_hammer": ("020_hammer",),
+    "move_stapler_pad": ("048_stapler",),
+    "place_fan": ("099_fan",),
+    "place_object_stand": ("074_displaystand", "048_stapler", "050_bell"),
+    "move_can_pot": ("105_sauce-can",),
+    "hanging_mug": ("039_mug",),
+    "place_object_scale": ("050_bell",),
+    "stamp_seal": ("100_seal",),
+}
+PAD_TARGETS = {"move_stapler_pad": "pad_pose", "place_fan": "target_pose"}
+
+
+def _fix_mesh_inertia(body):
+    """Restore uniform-density inertia only where the stored value is physically impossible."""
+    import sapien
+
+    # Actor.set_mass replaces m but leaves the original principal moments. Reconstruct
+    # PhysX's original compound mass by summing convex volumes (including overlaps).
+    mass = 0.0
+    radius_sq = 0.0
+    for shape in body.collision_shapes:
+        if not isinstance(shape, sapien.physx.PhysxCollisionShapeConvexMesh):
+            return False
+        vertices = shape.vertices.astype(np.float64) * shape.scale
+        a, b, c = vertices[shape.triangles].transpose(1, 0, 2)
+        volume = abs(np.einsum("ij,ij->", a, np.cross(b, c))) / 6
+        mass += volume * shape.density
+        pose = shape.local_pose.to_transformation_matrix()
+        offsets = vertices @ pose[:3, :3].T + pose[:3, 3] - body.cmass_local_pose.p
+        radius_sq = max(radius_sq, float(np.max(np.sum(offsets**2, axis=1))))
+
+    # Every principal moment is <= m * R^2 for mass within radius R of the COM.
+    limit = body.mass * radius_sq * 1.001
+    if not (mass > 0 and limit > 0 and max(body.inertia) > limit):
+        return False
+    corrected = body.inertia * (body.mass / mass)
+    if not np.isfinite(corrected).all() or min(corrected) <= 0 or max(corrected) > limit:
+        return False
+    body.inertia = corrected
+    return True
+
+
+def _align_pad(env, target):
+    # These tasks pass scene=self.scene, bypassing RoboTwin's table height offset.
+    # Move the physical pad before settling and keep its cached target in sync.
+    pose = env.pad.get_pose()
+    z = float(pose.p[2])
+    if not env.table_z_bias or not np.isclose(z, 0.741, atol=1e-6, rtol=0):
+        return False
+    pose.p = [*pose.p[:2], z + env.table_z_bias]
+    env.pad.actor.set_pose(pose)
+    getattr(env, target)[2] = float(pose.p[2])
+    return True
+
+
 def configure_physics(env, task, profile):
     """Configure this task instance before the expert and policy create their scenes."""
-    assets = CONTACT_ASSETS.get(task)
+    assets = CONTACT_ASSETS.get(task, ())
+    inertia_assets = INERTIA_ASSETS.get(task, ()) if profile == "stable_v2" else ()
+    target = PAD_TARGETS.get(task) if profile == "stable_v2" else None
     info = {"requested": profile, "effective": "official"}
-    if profile == "official" or not assets:
+    if profile == "official" or not (assets or inertia_assets or target):
         return info
 
     import sapien
 
-    if not hasattr(sapien.physx.PhysxRigidDynamicComponent, "max_depenetration_velocity"):
+    if assets and not hasattr(sapien.physx.PhysxRigidDynamicComponent, "max_depenetration_velocity"):
         raise RuntimeError("The stable profile requires PhysX max_depenetration_velocity")
-    info.update(
-        effective="stable",
-        max_depenetration_velocity_m_s=MAX_DEPENETRATION_M_S,
-        assets=assets,
-        sapien_version=sapien.__version__,
-    )
+    info.update(effective=profile, sapien_version=sapien.__version__)
+    if assets:
+        info.update(max_depenetration_velocity_m_s=MAX_DEPENETRATION_M_S, assets=assets)
+    if inertia_assets:
+        info["inertia_corrections"] = {}
+    if target:
+        info.update(pad_target=target, pad_corrections=0)
+
     load_actors = env.load_actors
 
-    def load_with_contact_limits():
+    def load_with_fixes():
         result = load_actors()
-        # RoboTwin rebuilds the scene on every reset. Apply before check_stable()
-        # and before adding distractors. This limits penetration correction only.
+        # Called once per scene, before stability checks and before adding clutter.
+        if target and _align_pad(env, target):
+            info["pad_corrections"] += 1
         for body in env.scene.physx_system.rigid_dynamic_components:
-            if body.entity.name in assets and not body.kinematic:
+            if body.kinematic:
+                continue
+            name = body.entity.name
+            if name in assets:
                 body.max_depenetration_velocity = min(body.max_depenetration_velocity, MAX_DEPENETRATION_M_S)
+            if name in inertia_assets and _fix_mesh_inertia(body):
+                counts = info["inertia_corrections"]
+                counts[name] = counts.get(name, 0) + 1
         return result
 
-    env.load_actors = load_with_contact_limits
+    env.load_actors = load_with_fixes
     return info
 
 
@@ -177,9 +247,9 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--physics",
-        choices=["stable", "official"],
-        default="stable",
-        help="Limit PhysX penetration correction on bowl and basket tasks. Use official for upstream comparisons.",
+        choices=["stable", "stable_v2", "official"],
+        default="stable_v2",
+        help="stable: contact limits. stable_v2: also align pads and repair invalid inertia. official: unchanged.",
     )
     parser.add_argument("--no-video", action="store_true")
     args = parser.parse_args()
